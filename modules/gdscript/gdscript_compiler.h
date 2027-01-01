@@ -152,6 +152,7 @@ class GDScriptCompiler {
 	GDScriptDataType _gdtype_from_datatype(const GDScriptParser::DataType &p_datatype, GDScript *p_owner, bool p_handle_metatype = true);
 
 	struct UnboxedArithmeticBuilder;
+	int _try_array_loop(CodeGen &codegen, const GDScriptParser::ForNode *p_for, bool p_range);
 	bool _try_unboxed_loop(CodeGen &codegen, Error &r_error, const GDScriptParser::ForNode *p_for);
 	bool _try_add_scaled_vector3(CodeGen &codegen, const GDScriptCodeGenerator::Address &p_target, const GDScriptParser::AssignmentNode *p_assignment);
 	GDScriptCodeGenerator::Address _parse_expression(CodeGen &codegen, Error &r_error, const GDScriptParser::ExpressionNode *p_expression, bool p_root = false, bool p_initializer = false);

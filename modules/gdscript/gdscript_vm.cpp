@@ -309,6 +309,7 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_OPERATOR_VALIDATED, \
 		&&OPCODE_ADD_VECTOR3, \
 		&&OPCODE_SCALE_VECTOR3, \
+		&&OPCODE_ARRAY_LOOP, \
 		&&OPCODE_UNBOXED_LOOP, \
 		&&OPCODE_ADD_SCALED_VECTOR3, \
 		&&OPCODE_GET_PACKED_VECTOR3, \
@@ -1237,6 +1238,21 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 				*VariantInternal::get_vector3(dst) = *VariantInternal::get_vector3(a) * *VariantInternal::get_float(b);
 				ip += 4;
+			}
+			DISPATCH_OPCODE;
+
+			OPCODE(OPCODE_ARRAY_LOOP) {
+				CHECK_SPACE(8);
+				GET_VARIANT_PTR(count, 0);
+				GET_VARIANT_PTR(dst, 1);
+				GET_VARIANT_PTR(src, 2);
+				GET_VARIANT_PTR(scale, 3);
+				const auto op = ArrayStorage::Loop(_code_ptr[ip + 5]);
+				if (count->get_type() == Variant::INT && ArrayStorage::try_loop(*dst, *src, *scale, *VariantInternal::get_int(count), op, _code_ptr[ip + 6])) {
+					ip = _code_ptr[ip + 7];
+				} else {
+					ip += 8;
+				}
 			}
 			DISPATCH_OPCODE;
 
