@@ -387,6 +387,7 @@ private:
 	};
 	InlineLeaf inline_leaf = InlineLeaf::NONE;
 	bool _try_inline_leaf(Variant **p_args, Variant &r_result) const;
+	bool _try_array_program(GDScriptInstance *p_instance, Variant **p_bases, const int *p_code, int p_depth) const;
 	Vector<GDScriptDataType> argument_types;
 	GDScriptDataType return_type;
 	MethodInfo method_info;
