@@ -352,6 +352,7 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_CONSTRUCT_TYPED_DICTIONARY, \
 		&&OPCODE_CALL, \
 		&&OPCODE_CALL_RETURN, \
+		&&OPCODE_CALL_SELF_LEAF, \
 		&&OPCODE_CALL_ASYNC, \
 		&&OPCODE_CALL_UTILITY, \
 		&&OPCODE_CALL_UTILITY_VALIDATED, \
@@ -2361,13 +2362,43 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 			}
 			DISPATCH_OPCODE;
 
+			OPCODE(OPCODE_CALL_SELF_LEAF) {
+#ifdef GDSCRIPT_DIRECT_LEAF
+				// Resolve the live receiver and target. A subclass may override this
+				// method, and script reload must not leave cached function pointers.
+				if (p_instance && call_depth < MAX_CALL_DEPTH && stack[ADDR_STACK_SELF].get_type() == Variant::OBJECT) {
+					Object *owner = *VariantInternal::get_object(&stack[ADDR_STACK_SELF]);
+					// A native call may have replaced the script instance.
+					if (can_call_leaf_directly(owner) && owner->get_script_instance() == p_instance &&
+							p_instance->script.ptr() == _script && _script->valid) {
+						const int count = _code_ptr[ip + 1];
+						const int argc = count - 2;
+						const StringName &method = _global_names_ptr[_code_ptr[ip + count + 3]];
+						GDScriptFunction *const *target = _script->member_functions.getptr(method);
+						GET_VARIANT_PTR(ret, count);
+						if (target && !(*target)->unboxed_leaf.is_empty() && (*target)->_argument_count == argc &&
+								(ret->get_type() == Variant::NIL || ret->get_type() == (*target)->return_type.builtin_type)) {
+							for (int i = 0; i < argc; i++) {
+								GET_VARIANT_PTR(arg, i + 1);
+								instruction_args[i] = arg;
+							}
+							if ((*target)->_try_call_unboxed(nullptr, (const Variant **)instruction_args, *ret)) {
+								ip += count + 4;
+								DISPATCH_OPCODE;
+							}
+						}
+					}
+				}
+#endif
+				// Same operands as CALL_RETURN. On a miss, ip is unchanged.
+#if !defined(__GNUC__) && !defined(__clang__)
+				[[fallthrough]];
+#endif
+			}
 			OPCODE(OPCODE_CALL_ASYNC)
 			OPCODE(OPCODE_CALL_RETURN)
 			OPCODE(OPCODE_CALL) {
 				bool call_ret = (_code_ptr[ip]) != OPCODE_CALL;
-#ifdef GDSCRIPT_DIRECT_LEAF
-				const bool ordinary_return = _code_ptr[ip] == OPCODE_CALL_RETURN;
-#endif
 #ifdef DEBUG_ENABLED
 				bool call_async = (_code_ptr[ip]) == OPCODE_CALL_ASYNC;
 #endif
@@ -2403,31 +2434,8 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				Callable::CallError err;
 				if (call_ret) {
 					GET_INSTRUCTION_ARG(ret, argc + 1);
-#ifdef GDSCRIPT_DIRECT_LEAF
-					// Re-resolve against the live instance. Do not cache function
-					// pointers across reloads or bypass inherited dispatch. Special
-					// methods may have work before GDScriptInstance::callp.
-					bool completed = false;
-					if (ordinary_return && (leaf_name_mask & (uint64_t(1) << (methodname_idx & 63))) &&
-							base == &stack[ADDR_STACK_SELF] && p_instance && call_depth < MAX_CALL_DEPTH &&
-							base->get_type() == Variant::OBJECT && *methodname != SNAME("_ready") && *methodname != SNAME("free")) {
-						Object *owner = *VariantInternal::get_object(base);
-						if (can_call_leaf_directly(owner) && owner->get_script_instance() == p_instance && p_instance->script.ptr() == _script && _script->valid) {
-							GDScriptFunction *const *target = _script->member_functions.getptr(*methodname);
-							if (target && !(*target)->unboxed_leaf.is_empty() && (*target)->_argument_count == argc &&
-									(ret->get_type() == Variant::NIL || ret->get_type() == (*target)->return_type.builtin_type)) {
-								// The leaf cannot call out. All operands are read before
-								// writing the caller's return slot, including aliased inputs.
-								completed = (*target)->_try_call_unboxed(nullptr, (const Variant **)argptrs, *ret);
-							}
-						}
-					}
-					if (!completed)
-#endif
-					{
-						base->callp(*methodname, (const Variant **)argptrs, argc, temp_ret, err);
-						*ret = temp_ret;
-					}
+					base->callp(*methodname, (const Variant **)argptrs, argc, temp_ret, err);
+					*ret = temp_ret;
 #ifdef DEBUG_ENABLED
 					if (ret->get_type() == Variant::NIL) {
 						if (base_type == Variant::OBJECT) {

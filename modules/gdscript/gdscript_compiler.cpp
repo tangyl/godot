@@ -2659,7 +2659,8 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 GDScriptFunction *GDScriptCompiler::_parse_function(Error &r_error, GDScript *p_script, const GDScriptParser::ClassNode *p_class, const GDScriptParser::FunctionNode *p_func, bool p_for_ready, bool p_for_lambda) {
 	r_error = OK;
 	CodeGen codegen;
-	codegen.generator = memnew(GDScriptByteCodeGenerator);
+	GDScriptByteCodeGenerator *bytecode = memnew(GDScriptByteCodeGenerator);
+	codegen.generator = bytecode;
 
 	codegen.class_node = p_class;
 	codegen.script = p_script;
@@ -2908,6 +2909,9 @@ GDScriptFunction *GDScriptCompiler::_parse_function(Error &r_error, GDScript *p_
 
 	if (!is_implicit_initializer && !is_implicit_ready && !p_for_lambda) {
 		p_script->member_functions[func_name] = gd_function;
+		if (!bytecode->get_call_return_offsets().is_empty()) {
+			pending_return_calls[func_name] = bytecode->get_call_return_offsets();
+		}
 	}
 
 	memdelete(codegen.generator);
@@ -3393,6 +3397,7 @@ Error GDScriptCompiler::_prepare_compilation(GDScript *p_script, const GDScriptP
 }
 
 Error GDScriptCompiler::_compile_class(GDScript *p_script, const GDScriptParser::ClassNode *p_class, bool p_keep_state) {
+	pending_return_calls.clear();
 	// Compile member functions, getters, and setters.
 	for (int i = 0; i < p_class->members.size(); i++) {
 		const GDScriptParser::ClassNode::Member &member = p_class->members[i];
@@ -3461,17 +3466,26 @@ Error GDScriptCompiler::_compile_class(GDScript *p_script, const GDScriptParser:
 #endif //DEBUG_ENABLED
 
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
-	// All member functions are available now, including forward references.
-	// Reject ordinary self calls before doing a second method lookup.
-	for (const KeyValue<StringName, GDScriptFunction *> &entry : p_script->member_functions) {
-		GDScriptFunction *caller = entry.value;
-		for (int i = 0; i < caller->_global_names_count; i++) {
-			GDScriptFunction *const *target = p_script->member_functions.getptr(caller->_global_names_ptr[i]);
-			if (target && !(*target)->unboxed_leaf.is_empty()) {
-				caller->leaf_name_mask |= uint64_t(1) << (i & 63);
+	// Resolve forward references after all methods are available. Only the opcode
+	// changes, so jumps, exception paths and temporary addresses stay intact.
+	for (const KeyValue<StringName, Vector<int>> &entry : pending_return_calls) {
+		GDScriptFunction *caller = p_script->member_functions[entry.key];
+		for (int offset : entry.value) {
+			int *call = caller->_code_ptr + offset;
+			const int count = call[1]; // Arguments followed by self and result.
+			DEV_ASSERT(call[0] == GDScriptFunction::OPCODE_CALL_RETURN);
+			if (call[count] != GDScriptFunction::ADDR_SELF) {
+				continue;
+			}
+			const StringName &method = caller->_global_names_ptr[call[count + 3]];
+			GDScriptFunction *const *target = p_script->member_functions.getptr(method);
+			if (target && !(*target)->unboxed_leaf.is_empty() && (*target)->_argument_count == count - 2 &&
+					method != SNAME("_ready") && method != SNAME("free")) {
+				call[0] = GDScriptFunction::OPCODE_CALL_SELF_LEAF;
 			}
 		}
 	}
+	pending_return_calls.clear();
 #endif
 
 	has_static_data = p_class->has_static_data;

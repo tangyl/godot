@@ -42,6 +42,8 @@ class GDScriptCompiler {
 	HashSet<GDScript *> parsed_classes;
 	HashSet<GDScript *> parsing_classes;
 	GDScript *main_script = nullptr;
+	// Compilation-only offsets, consumed before descending into inner classes.
+	HashMap<StringName, Vector<int>> pending_return_calls;
 
 	struct FunctionLambdaInfo {
 		GDScriptFunction *function = nullptr;
