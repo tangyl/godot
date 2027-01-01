@@ -30,6 +30,8 @@
 
 #include "variant_setget.h"
 
+#include "array_storage.h"
+
 #include "core/debugger/engine_debugger.h"
 #include "core/io/resource.h"
 #include "core/variant/variant_callable.h"
@@ -657,16 +659,7 @@ Variant Variant::get_named(const StringName &p_member, bool &r_valid) const {
 
 struct VariantIndexedSetGet_Array {
 	static void get(const Variant *base, int64_t index, Variant *value, bool *oob) {
-		int64_t size = VariantInternalAccessor<Array>::get(base).size();
-		if (index < 0) {
-			index += size;
-		}
-		if (index < 0 || index >= size) {
-			*oob = true;
-			return;
-		}
-		*value = (VariantInternalAccessor<Array>::get(base))[index];
-		*oob = false;
+		ArrayStorage::get_indexed(VariantInternalAccessor<Array>::get(base), index, value, oob);
 	}
 	static void ptr_get(const void *base, int64_t index, void *member) {
 		/* avoid ptrconvert for performance*/
@@ -675,7 +668,7 @@ struct VariantIndexedSetGet_Array {
 			index += v.size();
 		}
 		OOB_TEST(index, v.size());
-		PtrToArg<Variant>::encode(v[index], member);
+		PtrToArg<Variant>::encode(ArrayStorage::read(v, index), member);
 	}
 	static void set(Variant *base, int64_t index, const Variant *value, bool *valid, bool *oob) {
 		if (VariantInternalAccessor<Array>::get(base).is_read_only()) {
@@ -697,20 +690,7 @@ struct VariantIndexedSetGet_Array {
 		*valid = true;
 	}
 	static void validated_set(Variant *base, int64_t index, const Variant *value, bool *oob) {
-		if (VariantInternalAccessor<Array>::get(base).is_read_only()) {
-			*oob = true;
-			return;
-		}
-		int64_t size = VariantInternalAccessor<Array>::get(base).size();
-		if (index < 0) {
-			index += size;
-		}
-		if (index < 0 || index >= size) {
-			*oob = true;
-			return;
-		}
-		VariantInternalAccessor<Array>::get(base).set(index, *value);
-		*oob = false;
+		ArrayStorage::set_indexed(VariantInternalAccessor<Array>::get(base), index, value, oob);
 	}
 	static void ptr_set(void *base, int64_t index, const void *member) {
 		/* avoid ptrconvert for performance*/
@@ -1840,7 +1820,7 @@ Variant Variant::iter_get(const Variant &r_iter, bool &r_valid) const {
 				return Variant();
 			}
 #endif
-			return arr->get(idx);
+			return ArrayStorage::read(*arr, idx);
 		} break;
 		case PACKED_BYTE_ARRAY: {
 			const Vector<uint8_t> *arr = &PackedArrayRef<uint8_t>::get_array(_data.packed_array);

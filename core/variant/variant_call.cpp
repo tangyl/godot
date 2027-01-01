@@ -36,6 +36,7 @@
 #include "core/templates/local_vector.h"
 #include "core/variant/binder_common.h"
 #include "core/variant/method_ptrcall.h"
+#include "core/variant/array_storage.h"
 #include "core/variant/variant.h"
 #include "core/variant/variant_internal.h"
 
@@ -678,7 +679,15 @@ struct _VariantCall {
 	VARCALL_ARRAY_GETTER_SETTER(PackedVector2Array, Vector2)
 	VARCALL_ARRAY_GETTER_SETTER(PackedVector3Array, Vector3)
 	VARCALL_ARRAY_GETTER_SETTER(PackedVector4Array, Vector4)
-	VARCALL_ARRAY_GETTER_SETTER(Array, Variant)
+
+	static Variant func_Array_get(Array *p_instance, int64_t p_index) {
+		ERR_FAIL_INDEX_V(p_index, p_instance->size(), Variant());
+		return ArrayStorage::read(*p_instance, p_index);
+	}
+	static void func_Array_set(Array *p_instance, int64_t p_index, const Variant &p_value) {
+		ERR_FAIL_INDEX(p_index, p_instance->size());
+		p_instance->set(p_index, p_value);
+	}
 
 	static String func_PackedByteArray_get_string_from_ascii(PackedByteArray *p_instance) {
 		String s;

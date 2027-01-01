@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "array.h"
+#include "array_storage.h"
 
 STATIC_ASSERT_INCOMPLETE_TYPE(class, Dictionary);
 STATIC_ASSERT_INCOMPLETE_TYPE(class, Object);
@@ -41,17 +42,204 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, String);
 #include "core/variant/callable.h"
 #include "core/variant/container_type_validate.h"
 #include "core/variant/dictionary.h"
+#include "modules/modules_enabled.gen.h"
+
+#include <atomic>
 
 struct ArrayPrivate {
 	SafeRefCount refcount;
-	Vector<Variant> array;
-	Variant *read_only = nullptr; // If enabled, a pointer is used to a temporary value that is used to return read-only values.
+	union {
+		Vector<Variant> array;
+		Vector<int64_t> integers;
+		Vector<double> floats;
+		Vector<Vector2> vectors2;
+		Vector<Vector3> vectors3;
+	};
+	Variant *read_only = nullptr;
 	ContainerTypeValidate typed;
 
-	ArrayPrivate() {}
+	// Keep the original fields in place for Mono. Null selects compact
+	// storage. A const API can publish a boxed copy concurrently with
+	// value reads. Keep the old buffer alive for those readers until
+	// clear or destruction. Mutations still require external exclusion.
+	std::atomic<Vector<Variant> *> values{ &array };
+
+	ArrayPrivate() :
+			array() {}
 	ArrayPrivate(std::initializer_list<Variant> p_init) :
 			array(p_init) {}
+
+	_FORCE_INLINE_ bool is_native() const {
+		return values.load(std::memory_order_acquire) == nullptr;
+	}
+
+	template <typename F>
+	_FORCE_INLINE_ decltype(auto) visit(F p_function) {
+		switch (typed.type) {
+			case Variant::INT:
+				return p_function(integers);
+			case Variant::FLOAT:
+				return p_function(floats);
+			case Variant::VECTOR2:
+				return p_function(vectors2);
+			default:
+				DEV_ASSERT(typed.type == Variant::VECTOR3);
+				return p_function(vectors3);
+		}
+	}
+
+	void enable_native() {
+#if !defined(MODULE_MONO_ENABLED) && !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+		// Mono accesses Vector<Variant> directly. Leave those builds boxed.
+		if (typed.type == Variant::INT || typed.type == Variant::FLOAT ||
+				typed.type == Variant::VECTOR2 || typed.type == Variant::VECTOR3) {
+			DEV_ASSERT(array.is_empty());
+			array.~Vector();
+			switch (typed.type) {
+				case Variant::INT:
+					memnew_placement(&integers, Vector<int64_t>);
+					break;
+				case Variant::FLOAT:
+					memnew_placement(&floats, Vector<double>);
+					break;
+				case Variant::VECTOR2:
+					memnew_placement(&vectors2, Vector<Vector2>);
+					break;
+				default:
+					memnew_placement(&vectors3, Vector<Vector3>);
+					break;
+			}
+			values.store(nullptr, std::memory_order_release);
+		}
+#endif
+	}
+
+	_NO_INLINE_ Vector<Variant> *promote() {
+		Vector<Variant> *copy = memnew(Vector<Variant>);
+		visit([&](const auto &p_buffer) {
+			const int count = p_buffer.size();
+			CRASH_COND(copy->resize(count) != OK);
+			Variant *dst = copy->ptrw();
+			for (int i = 0; i < count; i++) {
+				dst[i] = p_buffer[i];
+			}
+		});
+		Vector<Variant> *expected = nullptr;
+		if (!values.compare_exchange_strong(expected, copy, std::memory_order_acq_rel)) {
+			memdelete(copy);
+			return expected;
+		}
+		return copy;
+	}
+
+	_FORCE_INLINE_ Vector<Variant> &boxed() {
+		Vector<Variant> *current = values.load(std::memory_order_acquire);
+		return current ? *current : *promote();
+	}
+
+	bool copy_native(ArrayPrivate *p_from) {
+		if (!is_native() || !p_from->is_native()) {
+			return false;
+		}
+		DEV_ASSERT(typed.type == p_from->typed.type);
+		switch (typed.type) {
+			case Variant::INT:
+				integers = p_from->integers;
+				break;
+			case Variant::FLOAT:
+				floats = p_from->floats;
+				break;
+			case Variant::VECTOR2:
+				vectors2 = p_from->vectors2;
+				break;
+			default:
+				vectors3 = p_from->vectors3;
+				break;
+		}
+		return true;
+	}
+
+	~ArrayPrivate() {
+		Vector<Variant> *current = values.load(std::memory_order_relaxed);
+		if (current == &array) {
+			array.~Vector();
+		} else {
+			if (current) {
+				memdelete(current);
+			}
+			visit([](auto &p_buffer) { p_buffer.~Vector(); });
+		}
+	}
 };
+
+static _FORCE_INLINE_ ArrayPrivate *get_storage(const Array &p_array) {
+	return static_cast<ArrayPrivate *>(const_cast<void *>(p_array.id()));
+}
+
+static _FORCE_INLINE_ bool adjust_array_index(int64_t &r_index, int64_t p_size) {
+	if (r_index < 0) {
+		r_index += p_size;
+	}
+	return r_index < 0 || r_index >= p_size;
+}
+
+void ArrayStorage::get_indexed(const Array &p_array, int64_t p_index, Variant *r_value, bool *r_oob) {
+	ArrayPrivate *data = get_storage(p_array);
+	if (Vector<Variant> *boxed = data->values.load(std::memory_order_acquire)) {
+		*r_oob = adjust_array_index(p_index, boxed->size());
+		if (!*r_oob) {
+			const Variant &element = (*boxed)[p_index];
+			// An assignment can release the last reference to the source.
+			if (r_value->get_type() == Variant::ARRAY) {
+				*r_value = Variant(element);
+			} else {
+				*r_value = element;
+			}
+		}
+		return;
+	}
+	data->visit([&](const auto &p_buffer) {
+		*r_oob = adjust_array_index(p_index, p_buffer.size());
+		if (!*r_oob) {
+			auto value = p_buffer[p_index];
+			if (r_value->get_type() == data->typed.type) {
+				VariantInternalAccessor<decltype(value)>::set(r_value, value);
+			} else {
+				*r_value = value;
+			}
+		}
+	});
+}
+
+void ArrayStorage::set_indexed(Array &p_array, int64_t p_index, const Variant *p_value, bool *r_oob) {
+	ArrayPrivate *data = get_storage(p_array);
+	if (data->read_only) {
+		*r_oob = true;
+		return;
+	}
+	if (data->is_native() && data->typed.type == p_value->get_type()) {
+		data->visit([&](auto &p_buffer) {
+			*r_oob = adjust_array_index(p_index, p_buffer.size());
+			if (!*r_oob) {
+				using T = std::remove_pointer_t<decltype(p_buffer.ptrw())>;
+				p_buffer.set(p_index, VariantInternalAccessor<T>::get(p_value));
+			}
+		});
+		return;
+	}
+	*r_oob = adjust_array_index(p_index, p_array.size());
+	if (!*r_oob) {
+		p_array.set(p_index, *p_value);
+	}
+}
+
+Variant ArrayStorage::read(const Array &p_array, int p_index) {
+	ArrayPrivate *data = get_storage(p_array);
+	if (data->is_native()) {
+		return data->visit([&](const auto &p_buffer) { return Variant(p_buffer[p_index]); });
+	}
+	return data->boxed()[p_index];
+}
 
 void Array::_ref(const Array &p_from) const {
 	ArrayPrivate *_fp = p_from._p;
@@ -86,44 +274,54 @@ void Array::_unref() const {
 }
 
 Array::Iterator Array::begin() {
-	return Iterator(_p->array.ptrw(), _p->read_only);
+	return Iterator(_p->boxed().ptrw(), _p->read_only);
 }
 
 Array::Iterator Array::end() {
-	return Iterator(_p->array.ptrw() + _p->array.size(), _p->read_only);
+	return Iterator(_p->boxed().ptrw() + _p->boxed().size(), _p->read_only);
 }
 
 Array::ConstIterator Array::begin() const {
-	return ConstIterator(_p->array.ptr());
+	return ConstIterator(_p->boxed().ptr());
 }
 
 Array::ConstIterator Array::end() const {
-	return ConstIterator(_p->array.ptr() + _p->array.size());
+	return ConstIterator(_p->boxed().ptr() + _p->boxed().size());
 }
 
 Variant &Array::operator[](int p_idx) {
 	if (unlikely(_p->read_only)) {
-		*_p->read_only = _p->array[p_idx];
+		*_p->read_only = _p->boxed()[p_idx];
 		return *_p->read_only;
 	}
-	return _p->array.write[p_idx];
+	return _p->boxed().write[p_idx];
 }
 
 const Variant &Array::operator[](int p_idx) const {
-	return _p->array[p_idx];
+	return _p->boxed()[p_idx];
 }
 
 int Array::size() const {
-	return _p->array.size();
+	if (_p->is_native()) {
+		return _p->visit([](const auto &p_buffer) { return int(p_buffer.size()); });
+	}
+	return _p->boxed().size();
 }
 
 bool Array::is_empty() const {
-	return _p->array.is_empty();
+	return size() == 0;
 }
 
 void Array::clear() {
 	ERR_FAIL_COND_MSG(_p->read_only, "Array is in read-only state.");
-	_p->array.clear();
+	if (_p->is_native()) {
+		_p->visit([](auto &p_buffer) { p_buffer.clear(); });
+		return;
+	}
+	_p->boxed().clear();
+	if (_p->values.load(std::memory_order_relaxed) != &_p->array) {
+		_p->visit([](auto &p_buffer) { p_buffer.clear(); });
+	}
 }
 
 bool Array::operator==(const Array &p_array) const {
@@ -139,8 +337,8 @@ bool Array::recursive_equal(const Array &p_array, int recursion_count) const {
 	if (_p == p_array._p) {
 		return true;
 	}
-	const Vector<Variant> &a1 = _p->array;
-	const Vector<Variant> &a2 = p_array._p->array;
+	const Vector<Variant> &a1 = _p->boxed();
+	const Vector<Variant> &a2 = p_array._p->boxed();
 	const int size = a1.size();
 	if (size != a2.size()) {
 		return false;
@@ -201,8 +399,8 @@ uint32_t Array::recursive_hash(int recursion_count) const {
 	uint32_t h = hash_murmur3_one_32(Variant::ARRAY);
 
 	recursion_count++;
-	for (int i = 0; i < _p->array.size(); i++) {
-		h = hash_murmur3_one_32(_p->array[i].recursive_hash(recursion_count), h);
+	for (int i = 0; i < _p->boxed().size(); i++) {
+		h = hash_murmur3_one_32(_p->boxed()[i].recursive_hash(recursion_count), h);
 	}
 	return hash_fmix32(h);
 }
@@ -219,15 +417,18 @@ void Array::assign(const Array &p_array) {
 	const ContainerTypeValidate &source_typed = p_array._p->typed;
 
 	if (typed == source_typed || typed.type == Variant::NIL || (source_typed.type == Variant::OBJECT && typed.can_reference(source_typed))) {
+		if (typed == source_typed && _p->copy_native(p_array._p)) {
+			return;
+		}
 		// from same to same or
 		// from anything to variants or
 		// from subclasses to base classes
-		_p->array = p_array._p->array;
+		_p->boxed() = p_array._p->boxed();
 		return;
 	}
 
-	const Variant *source = p_array._p->array.ptr();
-	int size = p_array._p->array.size();
+	const Variant *source = p_array._p->boxed().ptr();
+	int size = p_array._p->boxed().size();
 
 	if ((source_typed.type == Variant::NIL && typed.type == Variant::OBJECT) || (source_typed.type == Variant::OBJECT && source_typed.can_reference(typed))) {
 		// from variants to objects or
@@ -238,7 +439,7 @@ void Array::assign(const Array &p_array) {
 				ERR_FAIL_MSG(vformat(R"(Unable to convert array index %d from "%s" to "%s".)", i, Variant::get_type_name(element.get_type()), Variant::get_type_name(typed.type)));
 			}
 		}
-		_p->array = p_array._p->array;
+		_p->boxed() = p_array._p->boxed();
 		return;
 	}
 	if (typed.type == Variant::OBJECT || source_typed.type == Variant::OBJECT) {
@@ -276,40 +477,61 @@ void Array::assign(const Array &p_array) {
 		ERR_FAIL_MSG(vformat(R"(Cannot assign contents of "Array[%s]" to "Array[%s]".)", Variant::get_type_name(source_typed.type), Variant::get_type_name(typed.type)));
 	}
 
-	_p->array = array;
+	if (_p->is_native()) {
+		_p->visit([&](auto &p_buffer) {
+			using T = std::remove_pointer_t<decltype(p_buffer.ptrw())>;
+			CRASH_COND(p_buffer.resize_initialized(size) != OK);
+			T *write = p_buffer.ptrw();
+			for (int i = 0; i < size; i++) {
+				write[i] = VariantInternalAccessor<T>::get(&array[i]);
+			}
+		});
+		return;
+	}
+	_p->boxed() = array;
 }
 
 void Array::push_back(const Variant &p_value) {
 	ERR_FAIL_COND_MSG(_p->read_only, "Array is in read-only state.");
 	Variant value = p_value;
 	ERR_FAIL_COND(!_p->typed.validate(value, "push_back"));
-	_p->array.push_back(std::move(value));
+	if (_p->is_native()) {
+		_p->visit([&](auto &p_buffer) {
+			using T = std::remove_pointer_t<decltype(p_buffer.ptrw())>;
+			p_buffer.push_back(VariantInternalAccessor<T>::get(&value));
+		});
+		return;
+	}
+	_p->boxed().push_back(std::move(value));
 }
 
 void Array::append_array(const Array &p_array) {
 	ERR_FAIL_COND_MSG(_p->read_only, "Array is in read-only state.");
 
 	if (!is_typed() || _p->typed.can_reference(p_array._p->typed)) {
-		_p->array.append_array(p_array._p->array);
+		_p->boxed().append_array(p_array._p->boxed());
 		return;
 	}
 
-	Vector<Variant> validated_array = p_array._p->array;
+	Vector<Variant> validated_array = p_array._p->boxed();
 	Variant *write = validated_array.ptrw();
 	for (int i = 0; i < validated_array.size(); ++i) {
 		ERR_FAIL_COND(!_p->typed.validate(write[i], "append_array"));
 	}
 
-	_p->array.append_array(validated_array);
+	_p->boxed().append_array(validated_array);
 }
 
 Error Array::resize(int p_new_size) {
 	ERR_FAIL_COND_V_MSG(_p->read_only, ERR_LOCKED, "Array is in read-only state.");
 	Variant::Type &variant_type = _p->typed.type;
-	int old_size = _p->array.size();
-	Error err = _p->array.resize_initialized(p_new_size);
+	if (_p->is_native()) {
+		return _p->visit([&](auto &p_buffer) { return p_buffer.resize_initialized(p_new_size); });
+	}
+	int old_size = _p->boxed().size();
+	Error err = _p->boxed().resize_initialized(p_new_size);
 	if (!err && variant_type != Variant::NIL && variant_type != Variant::OBJECT) {
-		Variant *write = _p->array.ptrw();
+		Variant *write = _p->boxed().ptrw();
 		for (int i = old_size; i < p_new_size; i++) {
 			VariantInternal::initialize(&write[i], variant_type);
 		}
@@ -319,7 +541,10 @@ Error Array::resize(int p_new_size) {
 
 Error Array::reserve(int p_new_size) {
 	ERR_FAIL_COND_V_MSG(_p->read_only, ERR_LOCKED, "Array is in read-only state.");
-	return _p->array.reserve(p_new_size);
+	if (_p->is_native()) {
+		return _p->visit([&](auto &p_buffer) { return p_buffer.reserve(p_new_size); });
+	}
+	return _p->boxed().reserve(p_new_size);
 }
 
 Error Array::insert(int p_pos, const Variant &p_value) {
@@ -329,45 +554,52 @@ Error Array::insert(int p_pos, const Variant &p_value) {
 
 	if (p_pos < 0) {
 		// Relative offset from the end.
-		p_pos = _p->array.size() + p_pos;
+		p_pos = _p->boxed().size() + p_pos;
 	}
 
-	ERR_FAIL_INDEX_V_MSG(p_pos, _p->array.size() + 1, ERR_INVALID_PARAMETER, vformat("The calculated index %d is out of bounds (the array has %d elements). Leaving the array untouched.", p_pos, _p->array.size()));
+	ERR_FAIL_INDEX_V_MSG(p_pos, _p->boxed().size() + 1, ERR_INVALID_PARAMETER, vformat("The calculated index %d is out of bounds (the array has %d elements). Leaving the array untouched.", p_pos, _p->boxed().size()));
 
-	return _p->array.insert(p_pos, std::move(value));
+	return _p->boxed().insert(p_pos, std::move(value));
 }
 
 void Array::fill(const Variant &p_value) {
 	ERR_FAIL_COND_MSG(_p->read_only, "Array is in read-only state.");
 	Variant value = p_value;
 	ERR_FAIL_COND(!_p->typed.validate(value, "fill"));
-	_p->array.fill(std::move(value));
+	if (_p->is_native()) {
+		_p->visit([&](auto &p_buffer) {
+			using T = std::remove_pointer_t<decltype(p_buffer.ptrw())>;
+			p_buffer.fill(VariantInternalAccessor<T>::get(&value));
+		});
+		return;
+	}
+	_p->boxed().fill(std::move(value));
 }
 
 void Array::erase(const Variant &p_value) {
 	ERR_FAIL_COND_MSG(_p->read_only, "Array is in read-only state.");
 	Variant value = p_value;
 	ERR_FAIL_COND(!_p->typed.validate(value, "erase"));
-	_p->array.erase(value);
+	_p->boxed().erase(value);
 }
 
 Variant Array::front() const {
-	ERR_FAIL_COND_V_MSG(_p->array.is_empty(), Variant(), "Can't take value from empty array.");
+	ERR_FAIL_COND_V_MSG(_p->boxed().is_empty(), Variant(), "Can't take value from empty array.");
 	return operator[](0);
 }
 
 Variant Array::back() const {
-	ERR_FAIL_COND_V_MSG(_p->array.is_empty(), Variant(), "Can't take value from empty array.");
-	return operator[](_p->array.size() - 1);
+	ERR_FAIL_COND_V_MSG(_p->boxed().is_empty(), Variant(), "Can't take value from empty array.");
+	return operator[](_p->boxed().size() - 1);
 }
 
 Variant Array::pick_random() const {
-	ERR_FAIL_COND_V_MSG(_p->array.is_empty(), Variant(), "Can't take value from empty array.");
-	return operator[](Math::rand() % _p->array.size());
+	ERR_FAIL_COND_V_MSG(_p->boxed().is_empty(), Variant(), "Can't take value from empty array.");
+	return operator[](Math::rand() % _p->boxed().size());
 }
 
 int Array::find(const Variant &p_value, int p_from) const {
-	if (_p->array.is_empty()) {
+	if (_p->boxed().is_empty()) {
 		return -1;
 	}
 	Variant value = p_value;
@@ -380,7 +612,7 @@ int Array::find(const Variant &p_value, int p_from) const {
 	}
 
 	for (int i = p_from; i < size(); i++) {
-		if (StringLikeVariantComparator::compare(_p->array[i], value)) {
+		if (StringLikeVariantComparator::compare(_p->boxed()[i], value)) {
 			ret = i;
 			break;
 		}
@@ -399,7 +631,7 @@ int Array::find_custom(const Callable &p_callable, int p_from) const {
 	const Variant *argptrs[1];
 
 	for (int i = p_from; i < size(); i++) {
-		const Variant &val = _p->array[i];
+		const Variant &val = _p->boxed()[i];
 		argptrs[0] = &val;
 		Variant res;
 		Callable::CallError ce;
@@ -418,7 +650,7 @@ int Array::find_custom(const Callable &p_callable, int p_from) const {
 }
 
 int Array::rfind(const Variant &p_value, int p_from) const {
-	if (_p->array.is_empty()) {
+	if (_p->boxed().is_empty()) {
 		return -1;
 	}
 	Variant value = p_value;
@@ -426,15 +658,15 @@ int Array::rfind(const Variant &p_value, int p_from) const {
 
 	if (p_from < 0) {
 		// Relative offset from the end
-		p_from = _p->array.size() + p_from;
+		p_from = _p->boxed().size() + p_from;
 	}
-	if (p_from < 0 || p_from >= _p->array.size()) {
+	if (p_from < 0 || p_from >= _p->boxed().size()) {
 		// Limit to array boundaries
-		p_from = _p->array.size() - 1;
+		p_from = _p->boxed().size() - 1;
 	}
 
 	for (int i = p_from; i >= 0; i--) {
-		if (StringLikeVariantComparator::compare(_p->array[i], value)) {
+		if (StringLikeVariantComparator::compare(_p->boxed()[i], value)) {
 			return i;
 		}
 	}
@@ -443,23 +675,23 @@ int Array::rfind(const Variant &p_value, int p_from) const {
 }
 
 int Array::rfind_custom(const Callable &p_callable, int p_from) const {
-	if (_p->array.is_empty()) {
+	if (_p->boxed().is_empty()) {
 		return -1;
 	}
 
 	if (p_from < 0) {
 		// Relative offset from the end.
-		p_from = _p->array.size() + p_from;
+		p_from = _p->boxed().size() + p_from;
 	}
-	if (p_from < 0 || p_from >= _p->array.size()) {
+	if (p_from < 0 || p_from >= _p->boxed().size()) {
 		// Limit to array boundaries.
-		p_from = _p->array.size() - 1;
+		p_from = _p->boxed().size() - 1;
 	}
 
 	const Variant *argptrs[1];
 
 	for (int i = p_from; i >= 0; i--) {
-		const Variant &val = _p->array[i];
+		const Variant &val = _p->boxed()[i];
 		argptrs[0] = &val;
 		Variant res;
 		Callable::CallError ce;
@@ -480,13 +712,13 @@ int Array::rfind_custom(const Callable &p_callable, int p_from) const {
 int Array::count(const Variant &p_value) const {
 	Variant value = p_value;
 	ERR_FAIL_COND_V(!_p->typed.validate(value, "count"), 0);
-	if (_p->array.is_empty()) {
+	if (_p->boxed().is_empty()) {
 		return 0;
 	}
 
 	int amount = 0;
-	for (int i = 0; i < _p->array.size(); i++) {
-		if (StringLikeVariantComparator::compare(_p->array[i], value)) {
+	for (int i = 0; i < _p->boxed().size(); i++) {
+		if (StringLikeVariantComparator::compare(_p->boxed()[i], value)) {
 			amount++;
 		}
 	}
@@ -506,12 +738,12 @@ void Array::remove_at(int p_pos) {
 
 	if (p_pos < 0) {
 		// Relative offset from the end.
-		p_pos = _p->array.size() + p_pos;
+		p_pos = _p->boxed().size() + p_pos;
 	}
 
-	ERR_FAIL_INDEX_MSG(p_pos, _p->array.size(), vformat("The calculated index %d is out of bounds (the array has %d elements). Leaving the array untouched.", p_pos, _p->array.size()));
+	ERR_FAIL_INDEX_MSG(p_pos, _p->boxed().size(), vformat("The calculated index %d is out of bounds (the array has %d elements). Leaving the array untouched.", p_pos, _p->boxed().size()));
 
-	_p->array.remove_at(p_pos);
+	_p->boxed().remove_at(p_pos);
 }
 
 void Array::set(int p_idx, const Variant &p_value) {
@@ -519,7 +751,14 @@ void Array::set(int p_idx, const Variant &p_value) {
 	Variant value = p_value;
 	ERR_FAIL_COND(!_p->typed.validate(value, "set"));
 
-	_p->array.write[p_idx] = std::move(value);
+	if (_p->is_native()) {
+		_p->visit([&](auto &p_buffer) {
+			using T = std::remove_pointer_t<decltype(p_buffer.ptrw())>;
+			p_buffer.set(p_idx, VariantInternalAccessor<T>::get(&value));
+		});
+		return;
+	}
+	_p->boxed().write[p_idx] = std::move(value);
 }
 
 const Variant &Array::get(int p_idx) const {
@@ -543,13 +782,20 @@ Array Array::recursive_duplicate(bool p_deep, ResourceDeepDuplicateMode p_deep_s
 		return new_arr;
 	}
 
+	// Value-only buffers have identical deep and shallow copy semantics.
+	if (_p->is_native()) {
+		new_arr._p->enable_native();
+		if (new_arr._p->copy_native(_p)) {
+			return new_arr;
+		}
+	}
 	if (p_deep) {
 		bool is_call_chain_end = recursion_count == 0;
 
 		recursion_count++;
 		int element_count = size();
 		new_arr.resize(element_count);
-		Variant *write = new_arr._p->array.ptrw();
+		Variant *write = new_arr._p->boxed().ptrw();
 		for (int i = 0; i < element_count; i++) {
 			write[i] = get(i).recursive_duplicate(true, p_deep_subresources_mode, recursion_count);
 		}
@@ -559,7 +805,7 @@ Array Array::recursive_duplicate(bool p_deep, ResourceDeepDuplicateMode p_deep_s
 			Resource::_teardown_duplicate_from_variant();
 		}
 	} else {
-		new_arr._p->array = _p->array;
+		new_arr._p->boxed() = _p->boxed();
 	}
 
 	return new_arr;
@@ -592,7 +838,7 @@ Array Array::slice(int p_begin, int p_end, int p_step, bool p_deep) const {
 	int result_size = (end - begin) / p_step + (((end - begin) % p_step != 0) ? 1 : 0);
 	result.resize(result_size);
 
-	Variant *write = result._p->array.ptrw();
+	Variant *write = result._p->boxed().ptrw();
 	for (int src_idx = begin, dest_idx = 0; dest_idx < result_size; ++dest_idx) {
 		write[dest_idx] = p_deep ? get(src_idx).duplicate(true) : get(src_idx);
 		src_idx += p_step;
@@ -608,7 +854,7 @@ Array Array::filter(const Callable &p_callable) const {
 	int accepted_count = 0;
 
 	const Variant *argptrs[1];
-	Variant *write = new_arr._p->array.ptrw();
+	Variant *write = new_arr._p->boxed().ptrw();
 	for (int i = 0; i < size(); i++) {
 		argptrs[0] = &get(i);
 
@@ -635,7 +881,7 @@ Array Array::map(const Callable &p_callable) const {
 	new_arr.resize(size());
 
 	const Variant *argptrs[1];
-	Variant *write = new_arr._p->array.ptrw();
+	Variant *write = new_arr._p->boxed().ptrw();
 	for (int i = 0; i < size(); i++) {
 		argptrs[0] = &get(i);
 
@@ -732,21 +978,21 @@ struct _ArrayVariantSort {
 
 void Array::sort() {
 	ERR_FAIL_COND_MSG(_p->read_only, "Array is in read-only state.");
-	_p->array.sort_custom<_ArrayVariantSort>();
+	_p->boxed().sort_custom<_ArrayVariantSort>();
 }
 
 void Array::sort_custom(const Callable &p_callable) {
 	ERR_FAIL_COND_MSG(_p->read_only, "Array is in read-only state.");
-	_p->array.sort_custom<CallableComparator, true>(p_callable);
+	_p->boxed().sort_custom<CallableComparator, true>(p_callable);
 }
 
 void Array::shuffle() {
 	ERR_FAIL_COND_MSG(_p->read_only, "Array is in read-only state.");
-	const int n = _p->array.size();
+	const int n = _p->boxed().size();
 	if (n < 2) {
 		return;
 	}
-	Variant *data = _p->array.ptrw();
+	Variant *data = _p->boxed().ptrw();
 	for (int i = n - 1; i >= 1; i--) {
 		const int j = Math::rand() % (i + 1);
 		SWAP(data[i], data[j]);
@@ -756,34 +1002,34 @@ void Array::shuffle() {
 int Array::bsearch(const Variant &p_value, bool p_before) const {
 	Variant value = p_value;
 	ERR_FAIL_COND_V(!_p->typed.validate(value, "binary search"), -1);
-	return _p->array.span().bisect<_ArrayVariantSort>(value, p_before);
+	return _p->boxed().span().bisect<_ArrayVariantSort>(value, p_before);
 }
 
 int Array::bsearch_custom(const Variant &p_value, const Callable &p_callable, bool p_before) const {
 	Variant value = p_value;
 	ERR_FAIL_COND_V(!_p->typed.validate(value, "custom binary search"), -1);
 
-	return _p->array.bsearch_custom<CallableComparator>(value, p_before, p_callable);
+	return _p->boxed().bsearch_custom<CallableComparator>(value, p_before, p_callable);
 }
 
 void Array::reverse() {
 	ERR_FAIL_COND_MSG(_p->read_only, "Array is in read-only state.");
-	_p->array.reverse();
+	_p->boxed().reverse();
 }
 
 void Array::push_front(const Variant &p_value) {
 	ERR_FAIL_COND_MSG(_p->read_only, "Array is in read-only state.");
 	Variant value = p_value;
 	ERR_FAIL_COND(!_p->typed.validate(value, "push_front"));
-	_p->array.insert(0, std::move(value));
+	_p->boxed().insert(0, std::move(value));
 }
 
 Variant Array::pop_back() {
 	ERR_FAIL_COND_V_MSG(_p->read_only, Variant(), "Array is in read-only state.");
-	if (!_p->array.is_empty()) {
-		const int n = _p->array.size() - 1;
-		const Variant ret = _p->array.get(n);
-		_p->array.resize(n);
+	if (!_p->boxed().is_empty()) {
+		const int n = _p->boxed().size() - 1;
+		const Variant ret = _p->boxed().get(n);
+		_p->boxed().resize(n);
 		return ret;
 	}
 	return Variant();
@@ -791,9 +1037,9 @@ Variant Array::pop_back() {
 
 Variant Array::pop_front() {
 	ERR_FAIL_COND_V_MSG(_p->read_only, Variant(), "Array is in read-only state.");
-	if (!_p->array.is_empty()) {
-		const Variant ret = _p->array.get(0);
-		_p->array.remove_at(0);
+	if (!_p->boxed().is_empty()) {
+		const Variant ret = _p->boxed().get(0);
+		_p->boxed().remove_at(0);
 		return ret;
 	}
 	return Variant();
@@ -801,27 +1047,27 @@ Variant Array::pop_front() {
 
 Variant Array::pop_at(int p_pos) {
 	ERR_FAIL_COND_V_MSG(_p->read_only, Variant(), "Array is in read-only state.");
-	if (_p->array.is_empty()) {
+	if (_p->boxed().is_empty()) {
 		// Return `null` without printing an error to mimic `pop_back()` and `pop_front()` behavior.
 		return Variant();
 	}
 
 	if (p_pos < 0) {
 		// Relative offset from the end
-		p_pos = _p->array.size() + p_pos;
+		p_pos = _p->boxed().size() + p_pos;
 	}
 
 	ERR_FAIL_INDEX_V_MSG(
 			p_pos,
-			_p->array.size(),
+			_p->boxed().size(),
 			Variant(),
 			vformat(
 					"The calculated index %s is out of bounds (the array has %s elements). Leaving the array untouched and returning `null`.",
 					p_pos,
-					_p->array.size()));
+					_p->boxed().size()));
 
-	const Variant ret = _p->array.get(p_pos);
-	_p->array.remove_at(p_pos);
+	const Variant ret = _p->boxed().get(p_pos);
+	_p->boxed().remove_at(p_pos);
 	return ret;
 }
 
@@ -835,7 +1081,7 @@ Variant Array::min() const {
 	Variant is_less;
 	for (int i = 1; i < array_size; i++) {
 		bool valid;
-		Variant::evaluate(Variant::OP_LESS, _p->array[i], _p->array[min_index], is_less, valid);
+		Variant::evaluate(Variant::OP_LESS, _p->boxed()[i], _p->boxed()[min_index], is_less, valid);
 		if (!valid) {
 			return Variant(); //not a valid comparison
 		}
@@ -843,7 +1089,7 @@ Variant Array::min() const {
 			min_index = i;
 		}
 	}
-	return _p->array[min_index];
+	return _p->boxed()[min_index];
 }
 
 Variant Array::max() const {
@@ -856,7 +1102,7 @@ Variant Array::max() const {
 	Variant is_greater;
 	for (int i = 1; i < array_size; i++) {
 		bool valid;
-		Variant::evaluate(Variant::OP_GREATER, _p->array[i], _p->array[max_index], is_greater, valid);
+		Variant::evaluate(Variant::OP_GREATER, _p->boxed()[i], _p->boxed()[max_index], is_greater, valid);
 		if (!valid) {
 			return Variant(); //not a valid comparison
 		}
@@ -864,7 +1110,7 @@ Variant Array::max() const {
 			max_index = i;
 		}
 	}
-	return _p->array[max_index];
+	return _p->boxed()[max_index];
 }
 
 const void *Array::id() const {
@@ -884,7 +1130,7 @@ void Array::set_typed(const ContainerType &p_element_type) {
 
 void Array::set_typed(uint32_t p_type, const StringName &p_class_name, const Variant &p_script) {
 	ERR_FAIL_COND_MSG(_p->read_only, "Array is in read-only state.");
-	ERR_FAIL_COND_MSG(_p->array.size() > 0, "Type can only be set when array is empty.");
+	ERR_FAIL_COND_MSG(_p->boxed().size() > 0, "Type can only be set when array is empty.");
 	ERR_FAIL_COND_MSG(_p->refcount.get() > 1, "Type can only be set when array has no more than one user.");
 	ERR_FAIL_COND_MSG(_p->typed.type != Variant::NIL, "Type can only be set once.");
 	ERR_FAIL_COND_MSG(p_class_name != StringName() && p_type != Variant::OBJECT, "Class names can only be set for type OBJECT");
@@ -895,6 +1141,7 @@ void Array::set_typed(uint32_t p_type, const StringName &p_class_name, const Var
 	_p->typed.class_name = p_class_name;
 	_p->typed.script = script;
 	_p->typed.where = "TypedArray";
+	_p->enable_native();
 }
 
 bool Array::is_typed() const {
@@ -946,7 +1193,7 @@ bool Array::is_read_only() const {
 }
 
 Span<Variant> Array::span() const {
-	return _p->array.span();
+	return _p->boxed().span();
 }
 
 Array::Array(const Array &p_from) {
@@ -957,7 +1204,7 @@ Array::Array(const Array &p_from) {
 Array::Array(std::initializer_list<Variant> p_init) {
 	_p = memnew(ArrayPrivate);
 	_p->refcount.init();
-	_p->array = Vector<Variant>(p_init);
+	_p->boxed() = Vector<Variant>(p_init);
 }
 
 Array::Array() {
