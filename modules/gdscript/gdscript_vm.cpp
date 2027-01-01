@@ -46,6 +46,7 @@
 
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(_3D_DISABLED)
 #include "core/core_string_names.h"
+#include "core/object/object_db_batch.h"
 #include "scene/3d/node_3d.h"
 
 // Only specialize the exact native type. A native subclass or GDExtension
@@ -82,9 +83,14 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 		return false;
 	}
 	const Span<Variant> targets = actors.span();
+	// No callbacks or node dereferences during validation. The main-thread,
+	// in-tree and script guards still apply to every target before any write.
+	if (!ObjectDBBatch::validate_non_ref_objects(targets.ptr(), int(p_count))) {
+		return false;
+	}
 	for (int64_t i = 0; i < p_count; i++) {
-		Object *object = targets[i].get_validated_object();
-		if (!object || object->get_script_instance() || object != *VariantInternal::get_object(&targets[i])) {
+		Object *object = VariantInternalAccessor<Object *>::get(&targets[i]);
+		if (object->get_script_instance()) {
 			return false;
 		}
 		Node3D *node = get_exact_node_3d(object);

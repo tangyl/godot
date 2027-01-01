@@ -36,11 +36,13 @@
 #include "core/io/resource.h"
 #include "core/object/class_db.h"
 #include "core/object/message_queue.h"
+#include "core/object/object_db_batch.h"
 #include "core/object/script_language.h"
 #include "core/os/os.h"
 #include "core/string/print_string.h"
 #include "core/string/translation_server.h"
 #include "core/variant/typed_array.h"
+#include "core/variant/variant_internal.h"
 
 #ifdef DEBUG_ENABLED
 
@@ -2598,11 +2600,47 @@ void ObjectDB::remove_instance(Object *p_object) {
 	spin_lock.unlock();
 }
 
+// Keep slot internals inside ObjectDB. The validator is installed once at
+// core startup and has no dependency on scene or scripting types.
+static bool (*validate_object_span)(const Variant *, int) = nullptr;
+
+bool ObjectDBBatch::validate_non_ref_objects(const Variant *p_values, int p_count) {
+	return validate_object_span && p_values && p_count >= 0 && validate_object_span(p_values, p_count);
+}
+
 void ObjectDB::setup() {
-	//nothing to do now
+	validate_object_span = [](const Variant *p_values, int p_count) {
+		// Limit lock hold time even for very large arrays. Do not call any
+		// object methods, allocate or report errors while holding the lock.
+		constexpr int BATCH_SIZE = 128;
+		for (int i = 0; i < p_count;) {
+			const int end = i + MIN(BATCH_SIZE, p_count - i);
+			spin_lock.lock();
+			for (; i < end; i++) {
+				const Variant *value = p_values + i;
+				if (unlikely(value->get_type() != Variant::OBJECT)) {
+					break;
+				}
+				const uint64_t id = VariantInternal::get_object_id(value);
+				const uint32_t slot = id & OBJECTDB_SLOT_MAX_COUNT_MASK;
+				const uint64_t validator = (id >> OBJECTDB_SLOT_MAX_COUNT_BITS) & OBJECTDB_VALIDATOR_MASK;
+				if (unlikely(!id || (id & OBJECTDB_REFERENCE_BIT) || slot >= slot_max ||
+						object_slots[slot].validator != validator || !object_slots[slot].object ||
+						object_slots[slot].object != *VariantInternal::get_object(value))) {
+					break;
+				}
+			}
+			spin_lock.unlock();
+			if (unlikely(i != end)) {
+				return false;
+			}
+		}
+		return true;
+	};
 }
 
 void ObjectDB::cleanup() {
+	validate_object_span = nullptr;
 	spin_lock.lock();
 
 	if (slot_count > 0) {
