@@ -376,6 +376,16 @@ private:
 	StringName name;
 	StringName source;
 	bool _static = false;
+	enum class InlineLeaf : uint8_t {
+		NONE,
+		ADD,
+		SUBTRACT,
+		MULTIPLY,
+		ADD_PRODUCT,
+		SUBTRACT_PRODUCT,
+	};
+	InlineLeaf inline_leaf = InlineLeaf::NONE;
+	bool _try_inline_leaf(Variant **p_args, Variant &r_result) const;
 	Vector<GDScriptDataType> argument_types;
 	// NOTE: This is the expected return type, but coroutines can actually return a `GDScriptFunctionState` object.
 	// In VM it is currently only used to return a default value on error (as a fallback).

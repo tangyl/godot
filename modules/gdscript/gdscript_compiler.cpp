@@ -419,6 +419,41 @@ struct GDScriptCompiler::UnboxedArithmeticBuilder {
 		return true;
 	}
 
+	// Recognize complete register programs, not source spellings. A dead
+	// final operation or a different operand order must not change the result.
+	GDScriptFunction::InlineLeaf inline_shape(int p_argc, int p_result) const {
+		using Shape = GDScriptFunction::InlineLeaf;
+		if (p_argc == 2 && body.size() == Loop::OP_WORDS && p_result == 3 &&
+				body[1] == 3 && body[2] == 1 && body[3] == 2) {
+			switch (body[0]) {
+				case Loop::IADD:
+				case Loop::FADD:
+				case Loop::VADD:
+					return Shape::ADD;
+				case Loop::ISUB:
+				case Loop::FSUB:
+				case Loop::VSUB:
+					return Shape::SUBTRACT;
+				case Loop::IMUL:
+				case Loop::FMUL:
+				case Loop::VSCALE:
+					return Shape::MULTIPLY;
+			}
+		}
+		if (p_argc == 3 && body.size() == 2 * Loop::OP_WORDS && p_result == 5 &&
+				body[1] == 4 && body[2] == 2 && body[3] == 3 &&
+				body[5] == 5 && body[6] == 1 && body[7] == 4 &&
+				(body[0] == Loop::IMUL || body[0] == Loop::FMUL || body[0] == Loop::VSCALE)) {
+			if (body[4] == Loop::IADD || body[4] == Loop::FADD || body[4] == Loop::VADD) {
+				return Shape::ADD_PRODUCT;
+			}
+			if (body[4] == Loop::ISUB || body[4] == Loop::FSUB || body[4] == Loop::VSUB) {
+				return Shape::SUBTRACT_PRODUCT;
+			}
+		}
+		return Shape::NONE;
+	}
+
 	// Leaf format: result register, constant count, one exact type per
 	// parameter, [register, pool index] for constants, then arithmetic ops.
 	Vector<int> build_leaf(GDScriptCompiler &p_compiler, const GDScriptParser::FunctionNode *p_func, const GDScriptDataType &p_return) {
@@ -2895,18 +2930,23 @@ GDScriptFunction *GDScriptCompiler::_parse_function(Error &r_error, GDScript *p_
 
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
 	Vector<int> leaf;
+	GDScriptFunction::InlineLeaf inline_leaf = GDScriptFunction::InlineLeaf::NONE;
 	GDScriptLanguage *language = GDScriptLanguage::get_singleton();
 	if (p_func && !p_for_lambda && !is_initializer && !is_abstract && !p_func->is_coroutine && !p_func->is_vararg() &&
 			!optional_parameters && !language->should_track_call_stack() && !language->should_track_locals() &&
 			p_func->body->statements.size() <= GDScriptFunction::UnboxedLoop::MAX_OPS && p_func->parameters.size() < GDScriptFunction::UnboxedLoop::MAX_SLOTS) {
 		UnboxedArithmeticBuilder builder(codegen, StringName());
 		leaf = builder.build_leaf(*this, p_func, return_type);
+		if (!leaf.is_empty() && leaf[1] == 0) {
+			inline_leaf = builder.inline_shape(p_func->parameters.size(), leaf[0]);
+		}
 	}
 #endif
 
 	GDScriptFunction *gd_function = codegen.generator->write_end();
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
 	gd_function->unboxed_leaf = leaf;
+	gd_function->inline_leaf = inline_leaf;
 #endif
 
 	if (is_initializer) {
