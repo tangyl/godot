@@ -854,6 +854,24 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 					}
 					initializer_mutex.unlock();
 				} else if (likely(op_signature == actual_signature)) {
+#ifndef DEBUG_ENABLED
+					// Only specialize exact, already cached signatures. Read operands
+					// before changing a destination reused by a different result type.
+					if (actual_signature == ((Variant::VECTOR3 << 8) | Variant::FLOAT) && op == Variant::OP_MULTIPLY) {
+						const Vector3 result = *VariantInternal::get_vector3(a) * *VariantInternal::get_float(b);
+						VariantTypeAdjust<Vector3>::adjust(dst);
+						*VariantInternal::get_vector3(dst) = result;
+						ip += 7 + _pointer_size;
+						DISPATCH_OPCODE;
+					}
+					if (actual_signature == ((Variant::VECTOR3 << 8) | Variant::VECTOR3) && op == Variant::OP_ADD) {
+						const Vector3 result = *VariantInternal::get_vector3(a) + *VariantInternal::get_vector3(b);
+						VariantTypeAdjust<Vector3>::adjust(dst);
+						*VariantInternal::get_vector3(dst) = result;
+						ip += 7 + _pointer_size;
+						DISPATCH_OPCODE;
+					}
+#endif
 					// If the signature matches, we can use the optimized path.
 					Variant::Type ret_type = static_cast<Variant::Type>(_code_ptr[ip + 6]);
 					Variant::ValidatedOperatorEvaluator op_func = *reinterpret_cast<Variant::ValidatedOperatorEvaluator *>(&_code_ptr[ip + 7]);
