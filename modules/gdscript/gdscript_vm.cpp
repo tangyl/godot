@@ -106,6 +106,24 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 		}
 	}
 	if (p_steps) {
+		// Keep the common velocity/position case in one pass. Each index
+		// sees every preceding update, including writes through aliases.
+		ArrayStorage::Vector3Update updates[2];
+		if (ArrayStorage::prepare_vector3_updates(p_steps, p_size, p_count, updates)) {
+			auto advance = [](const ArrayStorage::Vector3Update &p_update, int64_t p_index) {
+				const Vector3 delta = p_update.src[p_index] * p_update.scale;
+				p_update.dst[p_index] += delta;
+			};
+			for (int64_t i = 0; i < p_count; i++) {
+				advance(updates[0], i);
+				if (p_size == 2) {
+					advance(updates[1], i);
+				}
+				VariantInternalAccessor<Node3D *>::get(&targets[i])->set_position(updates[p_size - 1].dst[i]);
+			}
+			return true;
+		}
+
 		// The whole target list is safe before the first arithmetic write.
 		// try_program also checks every operand before committing any step.
 		if (!ArrayStorage::try_program(p_steps, p_size, p_count)) {

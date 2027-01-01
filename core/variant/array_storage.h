@@ -49,6 +49,15 @@ struct Step {
 };
 bool try_program(const Step *p_steps, int p_size, int64_t p_count);
 
+// One or two dependent scaled additions. Keep the returned pointers only
+// until the end of the callback-free loop. Inputs may alias destinations.
+struct Vector3Update {
+	Vector3 *dst;
+	const Vector3 *src;
+	double scale;
+};
+bool prepare_vector3_updates(const Step *p_steps, int p_size, int64_t p_count, Vector3Update *r_updates);
+
 // Borrow only across a callback-free region that cannot mutate the source.
 const Vector3 *borrow_vector3_data(Variant &p_array, int64_t p_count);
 
