@@ -142,6 +142,17 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 
 				incr += 5;
 			} break;
+			case OPCODE_ADD_VECTOR3:
+			case OPCODE_SCALE_VECTOR3: {
+				text += "vector3 operator ";
+				text += DADDR(3);
+				text += " = ";
+				text += DADDR(1);
+				text += (opcode == OPCODE_ADD_VECTOR3 ? " + " : " * ");
+				text += DADDR(2);
+
+				incr += 4;
+			} break;
 			case OPCODE_TYPE_TEST_BUILTIN: {
 				text += "type test ";
 				text += DADDR(1);
