@@ -252,6 +252,52 @@ static bool _can_use_validate_call(const MethodBind *p_method, const Vector<GDSc
 	return true;
 }
 
+bool GDScriptCompiler::_try_add_scaled_vector3(CodeGen &codegen, const GDScriptCodeGenerator::Address &p_target, const GDScriptParser::AssignmentNode *p_assignment) {
+#ifdef DEBUG_ENABLED
+	return false;
+#else
+	if (p_assignment->operation != GDScriptParser::AssignmentNode::OP_ADDITION || p_assignment->use_conversion_assign ||
+			p_target.mode != GDScriptCodeGenerator::Address::LOCAL_VARIABLE || p_target.type.kind != GDScriptDataType::BUILTIN ||
+			p_target.type.builtin_type != Variant::VECTOR3 || p_assignment->assigned_value->type != GDScriptParser::Node::BINARY_OPERATOR ||
+			p_assignment->assigned_value->is_constant) {
+		return false;
+	}
+	const auto *binary = static_cast<const GDScriptParser::BinaryOpNode *>(p_assignment->assigned_value);
+	if (binary->operation != GDScriptParser::BinaryOpNode::OP_MULTIPLICATION) {
+		return false;
+	}
+
+	// Only fold side-effect-free operands. Calls, member reads and dynamic
+	// types must retain normal evaluation, including their order and errors.
+	auto local_address = [&codegen](const GDScriptParser::ExpressionNode *p_operand) -> const GDScriptCodeGenerator::Address * {
+		if (p_operand->type != GDScriptParser::Node::IDENTIFIER || p_operand->is_constant) {
+			return nullptr;
+		}
+		const auto *id = static_cast<const GDScriptParser::IdentifierNode *>(p_operand);
+		if (id->source == GDScriptParser::IdentifierNode::FUNCTION_PARAMETER) {
+			return codegen.parameters.getptr(id->name);
+		}
+		return id->source == GDScriptParser::IdentifierNode::LOCAL_VARIABLE ? codegen.locals.getptr(id->name) : nullptr;
+	};
+
+	const auto *vector = local_address(binary->left_operand);
+	if (!vector || vector->type.kind != GDScriptDataType::BUILTIN || vector->type.builtin_type != Variant::VECTOR3) {
+		return false;
+	}
+	if (binary->right_operand->is_constant && binary->right_operand->reduced_value.get_type() == Variant::FLOAT) {
+		codegen.generator->write_add_scaled_vector3(p_target, *vector, codegen.add_constant(binary->right_operand->reduced_value));
+		return true;
+	}
+
+	const auto *scale = local_address(binary->right_operand);
+	if (!scale || scale->type.kind != GDScriptDataType::BUILTIN || scale->type.builtin_type != Variant::FLOAT) {
+		return false;
+	}
+	codegen.generator->write_add_scaled_vector3(p_target, *vector, *scale);
+	return true;
+#endif
+}
+
 GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &codegen, Error &r_error, const GDScriptParser::ExpressionNode *p_expression, bool p_root, bool p_initializer) {
 	if (p_expression->is_constant && !(p_expression->type_constraint.is_meta_type && p_expression->type_constraint.kind == GDScriptParser::DataType::CLASS)) {
 		return codegen.add_constant(p_expression->reduced_value);
@@ -1341,6 +1387,10 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 					if (r_error) {
 						return GDScriptCodeGenerator::Address();
 					}
+				}
+
+				if (_try_add_scaled_vector3(codegen, target, assignment)) {
+					return GDScriptCodeGenerator::Address();
 				}
 
 				GDScriptCodeGenerator::Address assigned_value = _parse_expression(codegen, r_error, assignment->assigned_value);

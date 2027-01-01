@@ -801,6 +801,13 @@ void GDScriptByteCodeGenerator::write_end_ternary() {
 	ternary_result.pop_back();
 }
 
+void GDScriptByteCodeGenerator::write_add_scaled_vector3(const Address &p_target, const Address &p_vector, const Address &p_scale) {
+	append_opcode(GDScriptFunction::OPCODE_ADD_SCALED_VECTOR3);
+	append(p_target);
+	append(p_vector);
+	append(p_scale);
+}
+
 bool GDScriptByteCodeGenerator::try_write_add_indexed(const Address &p_target, const Address &p_index, const Address &p_source) {
 #ifndef DEBUG_ENABLED
 	if (IS_BUILTIN_TYPE(p_target, Variant::PACKED_VECTOR3_ARRAY) && IS_BUILTIN_TYPE(p_index, Variant::INT) && IS_BUILTIN_TYPE(p_source, Variant::VECTOR3)) {

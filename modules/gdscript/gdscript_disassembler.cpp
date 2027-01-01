@@ -153,6 +153,15 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 
 				incr += 4;
 			} break;
+			case OPCODE_ADD_SCALED_VECTOR3: {
+				text += "vector3 operator ";
+				text += DADDR(1);
+				text += " += ";
+				text += DADDR(2);
+				text += " * ";
+				text += DADDR(3);
+				incr += 4;
+			} break;
 			case OPCODE_GET_PACKED_VECTOR3:
 			case OPCODE_SET_PACKED_VECTOR3:
 			case OPCODE_ADD_PACKED_VECTOR3: {
