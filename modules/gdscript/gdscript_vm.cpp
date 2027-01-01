@@ -1205,16 +1205,24 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 			DISPATCH_OPCODE;
 
 			OPCODE(OPCODE_ARRAY_LOOP) {
-				CHECK_SPACE(8);
+				CHECK_SPACE(4);
 				GET_VARIANT_PTR(count, 0);
-				GET_VARIANT_PTR(dst, 1);
-				GET_VARIANT_PTR(src, 2);
-				GET_VARIANT_PTR(scale, 3);
-				const auto op = ArrayStorage::Loop(_code_ptr[ip + 5]);
-				if (count->get_type() == Variant::INT && ArrayStorage::try_loop(*dst, *src, *scale, *VariantInternal::get_int(count), op, _code_ptr[ip + 6])) {
-					ip = _code_ptr[ip + 7];
+				const int size = _code_ptr[ip + 2];
+				const int words = 4 + 5 * size;
+				CHECK_SPACE(words);
+				GD_ERR_BREAK(size < 1 || size > ArrayStorage::MAX_STEPS);
+				ArrayStorage::Step steps[ArrayStorage::MAX_STEPS];
+				for (int i = 0; i < size; i++) {
+					const int offset = 4 + 5 * i;
+					GET_VARIANT_PTR(dst, offset - 1);
+					GET_VARIANT_PTR(src, offset);
+					GET_VARIANT_PTR(scale, offset + 1);
+					steps[i] = { dst, src, scale, ArrayStorage::Loop(_code_ptr[ip + offset + 3]), _code_ptr[ip + offset + 4] };
+				}
+				if (count->get_type() == Variant::INT && ArrayStorage::try_program(steps, size, *VariantInternal::get_int(count))) {
+					ip = _code_ptr[ip + 3];
 				} else {
-					ip += 8;
+					ip += words;
 				}
 			}
 			DISPATCH_OPCODE;

@@ -571,11 +571,7 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 	using Loop = ArrayStorage::Loop;
 	GDScriptLanguage *language = GDScriptLanguage::get_singleton();
 	if (language->should_track_call_stack() || language->should_track_locals() || p_for->use_conversion_assign ||
-			p_for->loop->statements.size() != 1 || p_for->loop->statements[0]->type != Node::ASSIGNMENT) {
-		return -1;
-	}
-	const auto *assign = static_cast<const Assignment *>(p_for->loop->statements[0]);
-	if (assign->use_conversion_assign || (assign->operation != Assignment::OP_NONE && assign->operation != Assignment::OP_ADDITION)) {
+			p_for->loop->statements.is_empty() || p_for->loop->statements.size() > ArrayStorage::MAX_STEPS) {
 		return -1;
 	}
 	const Expr *bound = p_range ? static_cast<const GDScriptParser::CallNode *>(p_for->list)->arguments[0] : p_for->list;
@@ -642,63 +638,94 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 		}
 	};
 
-	const Expr *rhs = assign->assigned_value;
-	Address dst = indexed(assign->assignee);
-	Address src;
-	Address scale;
-	Loop op;
-	if (dst.mode == Address::NIL) {
-		// A local or parameter reduction cannot call a property setter.
-		dst = resolve(assign->assignee);
-		src = indexed(rhs);
-		if (assign->operation != Assignment::OP_ADDITION || (dst.mode != Address::LOCAL_VARIABLE && dst.mode != Address::FUNCTION_PARAMETER) ||
-				dst.type.kind != GDScriptDataType::BUILTIN || dst.type.builtin_type != element(src)) {
+	auto same = [](const Address &a, const Address &b) {
+		return a.mode == b.mode && a.address == b.address;
+	};
+	auto factor = [&](const Expr *p_expr) -> Address {
+		if (p_expr->is_constant && p_expr->reduced_value.get_type() == Variant::FLOAT) {
+			return codegen.add_constant(p_expr->reduced_value);
+		}
+		return resolve(p_expr);
+	};
+	LocalVector<GDScriptCodeGenerator::ArrayStep> steps;
+	for (const auto *statement : p_for->loop->statements) {
+		if (statement->type != Node::ASSIGNMENT) {
 			return -1;
 		}
-		op = Loop::SUM;
-	} else {
-		if (assign->operation == Assignment::OP_NONE && rhs->type == Node::SUBSCRIPT) {
+		const auto *assign = static_cast<const Assignment *>(statement);
+		if (assign->use_conversion_assign) {
+			return -1;
+		}
+		const Expr *rhs = assign->assigned_value;
+		Address dst = indexed(assign->assignee);
+		Address src;
+		Address scale;
+		Loop op;
+		if (dst.mode == Address::NIL) {
+			dst = resolve(assign->assignee);
 			src = indexed(rhs);
-			op = Loop::COPY;
+			if (assign->operation != Assignment::OP_ADDITION || (dst.mode != Address::LOCAL_VARIABLE && dst.mode != Address::FUNCTION_PARAMETER) ||
+					dst.type.kind != GDScriptDataType::BUILTIN || dst.type.builtin_type != element(src)) {
+				return -1;
+			}
+			op = Loop::SUM;
 		} else {
 			if (assign->operation == Assignment::OP_NONE) {
-				if (rhs->type != Node::BINARY_OPERATOR) {
-					return -1;
+				op = Loop::COPY;
+				if (rhs->type == Node::BINARY_OPERATOR) {
+					const auto *binary = static_cast<const Binary *>(rhs);
+					if (binary->operation == Binary::OP_ADDITION || binary->operation == Binary::OP_SUBTRACTION) {
+						if (!same(indexed(binary->left_operand), dst)) {
+							return -1;
+						}
+						op = binary->operation == Binary::OP_ADDITION ? Loop::ADD : Loop::SUBTRACT;
+						rhs = binary->right_operand;
+					}
 				}
-				const auto *add = static_cast<const Binary *>(rhs);
-				const Address left = indexed(add->left_operand);
-				if (add->operation != Binary::OP_ADDITION || left.mode != dst.mode || left.address != dst.address) {
-					return -1;
-				}
-				rhs = add->right_operand;
-			}
-			if (rhs->type != Node::BINARY_OPERATOR || element(dst) == Variant::INT) {
-				return -1;
-			}
-			const auto *mul = static_cast<const Binary *>(rhs);
-			if (mul->operation != Binary::OP_MULTIPLICATION) {
-				return -1;
-			}
-			src = indexed(mul->left_operand);
-			const Expr *factor = mul->right_operand;
-			if (factor->is_constant && factor->reduced_value.get_type() == Variant::FLOAT) {
-				scale = codegen.add_constant(factor->reduced_value);
+			} else if (assign->operation == Assignment::OP_ADDITION || assign->operation == Assignment::OP_SUBTRACTION) {
+				op = assign->operation == Assignment::OP_ADDITION ? Loop::ADD : Loop::SUBTRACT;
+			} else if (assign->operation == Assignment::OP_MULTIPLICATION) {
+				op = Loop::SCALE;
+				scale = factor(rhs);
+				src = dst;
 			} else {
-				scale = resolve(factor);
-			}
-			if (scale.type.kind != GDScriptDataType::BUILTIN || scale.type.builtin_type != Variant::FLOAT) {
 				return -1;
 			}
-			op = Loop::ADD_SCALED;
+			if (op != Loop::SCALE) {
+				if (rhs->type == Node::BINARY_OPERATOR) {
+					const auto *mul = static_cast<const Binary *>(rhs);
+					if (mul->operation != Binary::OP_MULTIPLICATION) {
+						return -1;
+					}
+					scale = factor(mul->right_operand);
+					rhs = mul->left_operand;
+					op = op == Loop::COPY ? Loop::SCALE : (op == Loop::ADD ? Loop::ADD_SCALED : Loop::SUBTRACT_SCALED);
+				}
+				src = indexed(rhs);
+			}
+			if (element(dst) != element(src) || dst.type.builtin_type != src.type.builtin_type) {
+				return -1;
+			}
+			if ((op == Loop::SCALE || op == Loop::ADD_SCALED || op == Loop::SUBTRACT_SCALED) &&
+					(element(dst) == Variant::INT || scale.type.kind != GDScriptDataType::BUILTIN || scale.type.builtin_type != Variant::FLOAT)) {
+				return -1;
+			}
 		}
-		if (element(dst) != element(src) || dst.type.builtin_type != src.type.builtin_type) {
+		if (element(src) == Variant::NIL) {
 			return -1;
 		}
+
+		// Reordering indices is unsafe if a reduction changes a factor
+		// or if two reductions carry state through the same scalar.
+		for (const auto &prior : steps) {
+			if ((op == Loop::SUM && (same(prior.dst, dst) || same(prior.scale, dst))) ||
+					(prior.op == int(Loop::SUM) && same(prior.dst, scale))) {
+				return -1;
+			}
+		}
+		steps.push_back({ dst, src, scale, int(op), int(element(src)) });
 	}
-	if (element(src) == Variant::NIL) {
-		return -1;
-	}
-	return codegen.generator->write_array_loop(p_range, dst, src, scale, int(op), int(element(src)));
+	return codegen.generator->write_array_loop(p_range, steps);
 #endif
 }
 
