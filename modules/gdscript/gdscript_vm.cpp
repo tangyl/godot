@@ -593,7 +593,7 @@ struct GDScriptArithmeticRegisters {
 };
 
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
-_NO_INLINE_ bool GDScriptFunction::_try_call_unboxed(const Variant **p_args, Variant &r_result) const {
+_NO_INLINE_ bool GDScriptFunction::_try_call_unboxed(Object *p_ref_owner, const Variant **p_args, Variant &r_result) const {
 	GDScriptArithmeticRegisters regs;
 	const int *program = unboxed_leaf.ptr();
 	const int *cursor = program + 2;
@@ -604,6 +604,10 @@ _NO_INLINE_ bool GDScriptFunction::_try_call_unboxed(const Variant **p_args, Var
 		}
 		regs.load(i + 1, type, p_args[i]);
 	}
+	// Reference-counted owners can observe construction and destruction of
+	// self. Hold the same reference, after argument binding and through return
+	// materialization, without constructing the rest of the Variant frame.
+	Variant self(p_ref_owner);
 	for (int i = 0; i < program[1]; i++, cursor += 2) {
 		const Variant *value = &_constants_ptr[cursor[1]];
 		regs.load(cursor[0], value->get_type(), value);
@@ -768,12 +772,12 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 		}
 
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
-		// A RefCounted self can observe the normal stack's reference changes.
-		// Keep that path, argument conversion and resumed frames intact.
-		if (!unboxed_leaf.is_empty() && p_argcount == _argument_count && (!p_instance || !p_instance->owner->is_ref_counted()) &&
-				_try_call_unboxed(p_args, retvalue)) {
-			call_depth--;
-			return retvalue;
+		if (!unboxed_leaf.is_empty() && p_argcount == _argument_count) {
+			Object *ref_owner = p_instance && p_instance->owner->is_ref_counted() ? p_instance->owner : nullptr;
+			if (_try_call_unboxed(ref_owner, p_args, retvalue)) {
+				call_depth--;
+				return retvalue;
+			}
 		}
 #endif
 
