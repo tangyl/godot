@@ -251,9 +251,9 @@ static bool _can_use_validate_call(const MethodBind *p_method, const Vector<GDSc
 	return true;
 }
 
-// Lower a whole straight-line loop or leave it to normal code generation.
-// Register 0 is the iteration index. Bindings live only at the loop boundaries.
-struct GDScriptCompiler::UnboxedLoopBuilder {
+// Lower a complete straight-line region or leave it to normal code generation.
+// Register zero is reserved for the iteration index in counted loops.
+struct GDScriptCompiler::UnboxedArithmeticBuilder {
 	using Address = GDScriptCodeGenerator::Address;
 	using Loop = GDScriptFunction::UnboxedLoop;
 	using Identifier = GDScriptParser::IdentifierNode;
@@ -272,7 +272,7 @@ struct GDScriptCompiler::UnboxedLoopBuilder {
 	LocalVector<Slot> slots;
 	LocalVector<int> body;
 
-	UnboxedLoopBuilder(CodeGen &p_codegen, const StringName &p_iterator) :
+	UnboxedArithmeticBuilder(CodeGen &p_codegen, const StringName &p_iterator) :
 			codegen(p_codegen), iterator(p_iterator) {
 		slots.resize(1);
 		slots[0].type = Variant::INT;
@@ -408,6 +408,64 @@ struct GDScriptCompiler::UnboxedLoopBuilder {
 		return true;
 	}
 
+	// Leaf format: result register, constant count, one exact type per
+	// parameter, [register, pool index] for constants, then arithmetic ops.
+	Vector<int> build_leaf(const GDScriptParser::FunctionNode *p_func, const GDScriptDataType &p_return) {
+		if (p_return.kind != GDScriptDataType::BUILTIN || (p_return.builtin_type != Variant::INT && p_return.builtin_type != Variant::FLOAT)) {
+			return {};
+		}
+		const auto &statements = p_func->body->statements;
+		if (statements.size() != 1 || statements[0]->type != GDScriptParser::Node::RETURN) {
+			return {};
+		}
+		const auto *ret = static_cast<const GDScriptParser::ReturnNode *>(statements[0]);
+		if (!ret->return_value || ret->void_return || ret->use_conversion) {
+			return {};
+		}
+
+		// Include unused parameters: a bad argument still has to raise an error.
+		for (const auto *param : p_func->parameters) {
+			const Address *addr = codegen.parameters.getptr(param->identifier->name);
+			if (!addr || addr->type.kind != GDScriptDataType::BUILTIN) {
+				return {};
+			}
+			int slot = allocate(addr->type.builtin_type);
+			if (slot < 0) {
+				return {};
+			}
+			slots[slot].address = *addr;
+		}
+		const int result = expression(ret->return_value);
+		if (result < 0 || body.is_empty() || slots[result].type != p_return.builtin_type) {
+			return {};
+		}
+		for (const Slot &s : slots) {
+			if (s.type == Variant::VECTOR3) {
+				return {};
+			}
+		}
+
+		Vector<int> program;
+		program.push_back(result);
+		program.push_back(0);
+		for (uint32_t i = 1; i <= p_func->parameters.size(); i++) {
+			program.push_back(slots[i].type);
+		}
+		int constants = 0;
+		for (uint32_t i = 1; i < slots.size(); i++) {
+			if (slots[i].constant.get_type() != Variant::NIL) {
+				program.push_back(i);
+				program.push_back(codegen.add_constant(slots[i].constant).address);
+				constants++;
+			}
+		}
+		program.write[1] = constants;
+		for (int word : body) {
+			program.push_back(word);
+		}
+		return program;
+	}
+
 	void write(const Address &p_count) {
 		LocalVector<GDScriptCodeGenerator::LoopBinding> bindings;
 		for (uint32_t i = 1; i < slots.size(); i++) {
@@ -434,7 +492,7 @@ bool GDScriptCompiler::_try_unboxed_loop(CodeGen &codegen, Error &r_error, const
 	if (count_type.kind != GDScriptDataType::BUILTIN || count_type.builtin_type != Variant::INT) {
 		return false;
 	}
-	UnboxedLoopBuilder plan(codegen, p_for->variable->name);
+	UnboxedArithmeticBuilder plan(codegen, p_for->variable->name);
 	if (!plan.build(p_for->loop)) {
 		return false;
 	}
@@ -2774,7 +2832,21 @@ GDScriptFunction *GDScriptCompiler::_parse_function(Error &r_error, GDScript *p_
 		codegen.generator->set_initial_line(0);
 	}
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	Vector<int> leaf;
+	GDScriptLanguage *language = GDScriptLanguage::get_singleton();
+	if (p_func && !p_for_lambda && !is_initializer && !is_abstract && !p_func->is_coroutine && !p_func->is_vararg() &&
+			!optional_parameters && !language->should_track_call_stack() && !language->should_track_locals() &&
+			p_func->body->statements.size() == 1 && p_func->parameters.size() < GDScriptFunction::UnboxedLoop::MAX_SLOTS) {
+		UnboxedArithmeticBuilder builder(codegen, StringName());
+		leaf = builder.build_leaf(p_func, return_type);
+	}
+#endif
+
 	GDScriptFunction *gd_function = codegen.generator->write_end();
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	gd_function->unboxed_leaf = leaf;
+#endif
 
 	if (is_initializer) {
 		p_script->initializer = gd_function;
