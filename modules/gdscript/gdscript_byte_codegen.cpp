@@ -805,6 +805,16 @@ void GDScriptByteCodeGenerator::write_set(const Address &p_target, const Address
 	if (HAS_BUILTIN_TYPE(p_target)) {
 		if (IS_BUILTIN_TYPE(p_index, Variant::INT) && Variant::get_member_validated_indexed_setter(p_target.type.builtin_type) &&
 				IS_BUILTIN_TYPE(p_source, Variant::get_indexed_element_type(p_target.type.builtin_type))) {
+#ifndef DEBUG_ENABLED
+			// Keep the validated handler's out-of-bounds diagnostics in debug builds.
+			if (p_target.type.builtin_type == Variant::PACKED_VECTOR3_ARRAY) {
+				append_opcode(GDScriptFunction::OPCODE_SET_PACKED_VECTOR3);
+				append(p_target);
+				append(p_index);
+				append(p_source);
+				return;
+			}
+#endif
 			// Use indexed setter instead.
 			Variant::ValidatedIndexedSetter setter = Variant::get_member_validated_indexed_setter(p_target.type.builtin_type);
 			append_opcode(GDScriptFunction::OPCODE_SET_INDEXED_VALIDATED);
@@ -833,6 +843,16 @@ void GDScriptByteCodeGenerator::write_set(const Address &p_target, const Address
 void GDScriptByteCodeGenerator::write_get(const Address &p_target, const Address &p_index, const Address &p_source) {
 	if (HAS_BUILTIN_TYPE(p_source)) {
 		if (IS_BUILTIN_TYPE(p_index, Variant::INT) && Variant::get_member_validated_indexed_getter(p_source.type.builtin_type)) {
+#ifndef DEBUG_ENABLED
+			// Keep the validated handler's out-of-bounds diagnostics in debug builds.
+			if (p_source.type.builtin_type == Variant::PACKED_VECTOR3_ARRAY) {
+				append_opcode(GDScriptFunction::OPCODE_GET_PACKED_VECTOR3);
+				append(p_source);
+				append(p_index);
+				append(p_target);
+				return;
+			}
+#endif
 			// Use indexed getter instead.
 			Variant::ValidatedIndexedGetter getter = Variant::get_member_validated_indexed_getter(p_source.type.builtin_type);
 			append_opcode(GDScriptFunction::OPCODE_GET_INDEXED_VALIDATED);
