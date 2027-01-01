@@ -347,6 +347,7 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_OPERATOR_VALIDATED, \
 		&&OPCODE_ADD_VECTOR3, \
 		&&OPCODE_SCALE_VECTOR3, \
+		&&OPCODE_LEAF_RECURRENCE, \
 		&&OPCODE_PUBLISH_POSITIONS, \
 		&&OPCODE_ARRAY_LOOP, \
 		&&OPCODE_UNBOXED_LOOP, \
@@ -834,6 +835,102 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 	}
 }
 
+// Resolve against the live receiver once, never cache a function across a call.
+// Only callback-free expressions with the exact numeric signature qualify.
+GDScriptFunction::InlineLeaf GDScriptFunction::_resolve_loop_leaf(GDScriptInstance *p_instance, Variant **p_bases, int p_depth, int p_method, int p_element, bool p_scaled) const {
+#ifdef GDSCRIPT_DIRECT_LEAF
+	const Variant &self = p_bases[ADDR_TYPE_STACK][ADDR_STACK_SELF];
+	if (!p_instance || p_depth >= MAX_CALL_DEPTH || self.get_type() != Variant::OBJECT) {
+		return InlineLeaf::NONE;
+	}
+	Object *owner = VariantInternalAccessor<Object *>::get(&self);
+	if (!can_call_leaf_directly(owner) || owner->get_script_instance() != p_instance ||
+			p_instance->script.ptr() != _script || !_script->valid) {
+		return InlineLeaf::NONE;
+	}
+	GDScriptFunction *const *entry = _script->member_functions.getptr(_global_names_ptr[p_method]);
+	if (!entry || (*entry)->unboxed_leaf.is_empty() || (*entry)->_argument_count != (p_scaled ? 3 : 2) ||
+			int((*entry)->return_type.builtin_type) != p_element) {
+		return InlineLeaf::NONE;
+	}
+	const int *types = (*entry)->unboxed_leaf.ptr() + 2;
+	const int factor = p_element == Variant::INT ? Variant::INT : Variant::FLOAT;
+	if (types[0] != p_element || types[1] != p_element || (p_scaled && types[2] != factor)) {
+		return InlineLeaf::NONE;
+	}
+	return (*entry)->inline_leaf;
+#else
+	return InlineLeaf::NONE;
+#endif
+}
+
+_NO_INLINE_ bool GDScriptFunction::_try_leaf_recurrence(GDScriptInstance *p_instance, Variant **p_bases, const int *p_code, int p_depth) const {
+	// All operands are typed locals or parameters. No writes before all
+	// guards pass, so a miss resumes the original loop at iteration zero.
+	Variant *stack = p_bases[ADDR_TYPE_STACK];
+	const Variant &count = stack[p_code[1] & ADDR_MASK];
+	Variant &dst = stack[p_code[2] & ADDR_MASK];
+	const Variant &src = stack[p_code[3] & ADDR_MASK];
+	const bool scaled = p_code[5] == 3;
+	const Variant *scale = scaled ? &stack[p_code[4] & ADDR_MASK] : nullptr;
+	const Variant::Type type = dst.get_type();
+	if (count.get_type() != Variant::INT || src.get_type() != type || &dst == &src ||
+			(scaled && (&dst == scale || scale->get_type() != (type == Variant::INT ? Variant::INT : Variant::FLOAT)))) {
+		return false;
+	}
+	const int64_t n = *VariantInternal::get_int(&count);
+	if (n <= 0) {
+		return true;
+	}
+	const InlineLeaf shape = _resolve_loop_leaf(p_instance, p_bases, p_depth, p_code[6], type, scaled);
+	if (shape == InlineLeaf::NONE || shape == InlineLeaf::MULTIPLY) {
+		return false;
+	}
+	const bool subtract = shape == InlineLeaf::SUBTRACT || shape == InlineLeaf::SUBTRACT_PRODUCT;
+	if (type == Variant::INT) {
+		// Integer leaves already use arithmetic modulo 2^64.
+		uint64_t delta = uint64_t(*VariantInternal::get_int(&src)) * uint64_t(n);
+		if (scaled) {
+			delta *= uint64_t(*VariantInternal::get_int(scale));
+		}
+		const uint64_t value = *VariantInternal::get_int(&dst);
+		*VariantInternal::get_int(&dst) = int64_t(subtract ? value - delta : value + delta);
+		return true;
+	}
+	// Keep floating-point additions in source order, with one rounded
+	// product and one rounded update per iteration. No multiplication by n.
+	auto accumulate = [n, subtract](auto &r_value, const auto &p_delta) {
+		auto value = r_value;
+		if (subtract) {
+			for (int64_t i = 0; i < n; i++) {
+				value -= p_delta;
+			}
+		} else {
+			for (int64_t i = 0; i < n; i++) {
+				value += p_delta;
+			}
+		}
+		r_value = value;
+	};
+	if (type == Variant::FLOAT) {
+		double delta = *VariantInternal::get_float(&src);
+		if (scaled) {
+			delta *= *VariantInternal::get_float(scale);
+		}
+		accumulate(*VariantInternal::get_float(&dst), delta);
+		return true;
+	}
+	if (type == Variant::VECTOR3) {
+		Vector3 delta = *VariantInternal::get_vector3(&src);
+		if (scaled) {
+			delta *= *VariantInternal::get_float(scale);
+		}
+		accumulate(*VariantInternal::get_vector3(&dst), delta);
+		return true;
+	}
+	return false;
+}
+
 // Keep array plan scratch space and method resolution off ordinary VM frames.
 // The compiler emits this instruction only for non-debug builds.
 _NO_INLINE_ bool GDScriptFunction::_try_array_program(GDScriptInstance *p_instance, Variant **p_bases, const int *p_code, int p_depth) const {
@@ -854,37 +951,13 @@ _NO_INLINE_ bool GDScriptFunction::_try_array_program(GDScriptInstance *p_instan
 		if (method < 0) {
 			continue;
 		}
-#ifdef GDSCRIPT_DIRECT_LEAF
-		// Apply the same live receiver guards as CALL_SELF_LEAF. The
-		// operation is derived from the compiled leaf, never its name.
-		if (!p_instance || p_depth >= MAX_CALL_DEPTH || p_bases[ADDR_TYPE_STACK][ADDR_STACK_SELF].get_type() != Variant::OBJECT) {
-			return false;
-		}
-		Object *owner = *VariantInternal::get_object(&p_bases[ADDR_TYPE_STACK][ADDR_STACK_SELF]);
-		if (!can_call_leaf_directly(owner) || owner->get_script_instance() != p_instance ||
-				p_instance->script.ptr() != _script || !_script->valid) {
-			return false;
-		}
-		GDScriptFunction *const *entry = _script->member_functions.getptr(_global_names_ptr[method]);
 		const bool scaled = steps[i].op == Loop::ADD_SCALED;
-		const int element = steps[i].element;
-		if (!entry || (*entry)->unboxed_leaf.is_empty() || (*entry)->_argument_count != (scaled ? 3 : 2) ||
-				int((*entry)->return_type.builtin_type) != element) {
-			return false;
-		}
-		const int *types = (*entry)->unboxed_leaf.ptr() + 2;
-		if (types[0] != element || types[1] != element || (scaled && types[2] != Variant::FLOAT)) {
-			return false;
-		}
-		const InlineLeaf shape = (*entry)->inline_leaf;
+		const InlineLeaf shape = _resolve_loop_leaf(p_instance, p_bases, p_depth, method, steps[i].element, scaled);
 		if (shape == (scaled ? InlineLeaf::SUBTRACT_PRODUCT : InlineLeaf::SUBTRACT)) {
 			steps[i].op = scaled ? Loop::SUBTRACT_SCALED : Loop::SUBTRACT;
 		} else if (shape != (scaled ? InlineLeaf::ADD_PRODUCT : InlineLeaf::ADD)) {
 			return false;
 		}
-#else
-		return false;
-#endif
 	}
 	return count->get_type() == Variant::INT && ArrayStorage::try_program(steps, size, *VariantInternal::get_int(count));
 }
@@ -1332,6 +1405,16 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 				*VariantInternal::get_vector3(dst) = *VariantInternal::get_vector3(a) * *VariantInternal::get_float(b);
 				ip += 4;
+			}
+			DISPATCH_OPCODE;
+
+			OPCODE(OPCODE_LEAF_RECURRENCE) {
+				CHECK_SPACE(8);
+				if (_try_leaf_recurrence(p_instance, variant_addresses, _code_ptr + ip, call_depth)) {
+					ip = _code_ptr[ip + 7];
+				} else {
+					ip += 8;
+				}
 			}
 			DISPATCH_OPCODE;
 

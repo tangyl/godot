@@ -153,6 +153,25 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 
 				incr += 4;
 			} break;
+			case OPCODE_LEAF_RECURRENCE: {
+				text += "leaf recurrence ";
+				text += DADDR(1);
+				text += " ";
+				text += DADDR(2);
+				text += " = ";
+				text += get_global_name(_code_ptr[ip + 6]);
+				text += "(";
+				text += DADDR(2);
+				text += ", ";
+				text += DADDR(3);
+				if (_code_ptr[ip + 5] == 3) {
+					text += ", ";
+					text += DADDR(4);
+				}
+				text += ") exit=";
+				text += itos(_code_ptr[ip + 7]);
+				incr += 8;
+			} break;
 			case OPCODE_PUBLISH_POSITIONS: {
 				text += "publish positions ";
 				text += DADDR(1);
