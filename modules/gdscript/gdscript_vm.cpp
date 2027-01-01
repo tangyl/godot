@@ -570,10 +570,8 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 				break;
 		}
 	}
-	const int *first = body;
-	for (int64_t i = 0; i < p_count; i++) {
-		integers[0] = i;
-		for (const int *ins = first; ins < p_end; ins += Loop::OP_WORDS) {
+	auto execute = [&](const int *p_first, const int *p_limit) {
+		for (const int *ins = p_first; ins < p_limit; ins += Loop::OP_WORDS) {
 			const int d = ins[1];
 			const int a = ins[2];
 			const int b = ins[3];
@@ -608,7 +606,36 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 					break;
 			}
 		}
-		first = body + p_prefix_words;
+	};
+	const int *repeat = body + p_prefix_words;
+	if (p_prefix_words > 0) {
+		execute(body, repeat);
+	}
+
+	// One accumulation with an invariant increment can stay in a C++ local
+	// throughout. Keep every rounded addition instead of multiplying by the count.
+	if (p_end - repeat == Loop::OP_WORDS && repeat[1] == repeat[2] && repeat[1] != repeat[3] && repeat[3] != 0 &&
+			(repeat[0] == Loop::FADD || repeat[0] == Loop::VADD)) {
+		if (repeat[0] == Loop::FADD) {
+			double value = floats[repeat[1]];
+			const double delta = floats[repeat[3]];
+			for (int64_t i = 0; i < p_count; i++) {
+				value += delta;
+			}
+			floats[repeat[1]] = value;
+		} else {
+			Vector3 value = vectors[repeat[1]];
+			const Vector3 delta = vectors[repeat[3]];
+			for (int64_t i = 0; i < p_count; i++) {
+				value += delta;
+			}
+			vectors[repeat[1]] = value;
+		}
+	} else {
+		for (int64_t i = 0; i < p_count; i++) {
+			integers[0] = i;
+			execute(repeat, p_end);
+		}
 	}
 	for (const int *b = p_bindings; b < body; b += Loop::BINDING_WORDS) {
 		if (!b[3]) {
