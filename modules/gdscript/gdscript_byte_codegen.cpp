@@ -613,6 +613,18 @@ void GDScriptByteCodeGenerator::write_binary_operator(const Address &p_target, V
 			}
 		}
 
+		// These validated operations have fixed operand and result types.
+		// Omit the evaluator index as well as the indirect call in the VM.
+		if (p_left_operand.type.builtin_type == Variant::VECTOR3 &&
+				((p_operator == Variant::OP_ADD && p_right_operand.type.builtin_type == Variant::VECTOR3) ||
+						(p_operator == Variant::OP_MULTIPLY && p_right_operand.type.builtin_type == Variant::FLOAT))) {
+			append_opcode(p_operator == Variant::OP_ADD ? GDScriptFunction::OPCODE_ADD_VECTOR3 : GDScriptFunction::OPCODE_SCALE_VECTOR3);
+			append(p_left_operand);
+			append(p_right_operand);
+			append(p_target);
+			return;
+		}
+
 		// Gather specific operator.
 		Variant::ValidatedOperatorEvaluator op_func = Variant::get_validated_operator_evaluator(p_operator, p_left_operand.type.builtin_type, p_right_operand.type.builtin_type);
 

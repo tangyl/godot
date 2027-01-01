@@ -256,6 +256,8 @@ void (*type_init_function_table[])(Variant *) = {
 	static const void *switch_table_ops[] = { \
 		&&OPCODE_OPERATOR, \
 		&&OPCODE_OPERATOR_VALIDATED, \
+		&&OPCODE_ADD_VECTOR3, \
+		&&OPCODE_SCALE_VECTOR3, \
 		&&OPCODE_TYPE_TEST_BUILTIN, \
 		&&OPCODE_TYPE_TEST_ARRAY, \
 		&&OPCODE_TYPE_TEST_DICTIONARY, \
@@ -859,6 +861,28 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				operator_func(a, b, dst);
 
 				ip += 5;
+			}
+			DISPATCH_OPCODE;
+
+			OPCODE(OPCODE_ADD_VECTOR3) {
+				CHECK_SPACE(4);
+				GET_VARIANT_PTR(a, 0);
+				GET_VARIANT_PTR(b, 1);
+				GET_VARIANT_PTR(dst, 2);
+
+				*VariantInternal::get_vector3(dst) = *VariantInternal::get_vector3(a) + *VariantInternal::get_vector3(b);
+				ip += 4;
+			}
+			DISPATCH_OPCODE;
+
+			OPCODE(OPCODE_SCALE_VECTOR3) {
+				CHECK_SPACE(4);
+				GET_VARIANT_PTR(a, 0);
+				GET_VARIANT_PTR(b, 1);
+				GET_VARIANT_PTR(dst, 2);
+
+				*VariantInternal::get_vector3(dst) = *VariantInternal::get_vector3(a) * *VariantInternal::get_float(b);
+				ip += 4;
 			}
 			DISPATCH_OPCODE;
 
