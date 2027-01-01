@@ -504,7 +504,7 @@ public:
 	virtual void write_ternary_true_expr(const Address &p_expr) override;
 	virtual void write_ternary_false_expr(const Address &p_expr) override;
 	virtual void write_end_ternary() override;
-	virtual int write_array_loop(bool p_range, const Address &p_dst, const Address &p_src, const Address &p_scale, int p_op, int p_element) override;
+	virtual int write_array_loop(bool p_range, const LocalVector<ArrayStep> &p_steps) override;
 	virtual void end_array_loop(int p_jump) override { patch_jump(p_jump); }
 	virtual void write_unboxed_loop(const Address &p_count, const LocalVector<LoopBinding> &p_bindings, const LocalVector<int> &p_body) override;
 	virtual void write_add_scaled_vector3(const Address &p_target, const Address &p_vector, const Address &p_scale) override;

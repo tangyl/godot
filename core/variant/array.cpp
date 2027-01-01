@@ -183,101 +183,138 @@ static _FORCE_INLINE_ bool adjust_array_index(int64_t &r_index, int64_t p_size) 
 	return r_index < 0 || r_index >= p_size;
 }
 
-// Each guard precedes the first write, including copy-on-write detachment.
-// A rejected loop resumes at its original bytecode with its count already saved.
-template <typename T>
-static bool run_array_loop(const Vector<T> &p_src, Vector<T> *p_dst, Variant &r_result, const Variant &p_scale, int64_t p_count, ArrayStorage::Loop p_op) {
-	using Loop = ArrayStorage::Loop;
-	if (p_count > p_src.size()) {
-		return false;
+// Hold the Vector objects, not their element pointers. ptrw() may detach
+// shared storage, so every kernel resolves its source after detachment.
+struct ArrayLoopBuffers {
+	void *src;
+	void *dst;
+};
+
+static void *resolve_array_buffer(Variant &p_value, int p_element, int64_t p_count, bool p_write) {
+	auto checked = [&](auto &p_buffer, Variant::Type p_type) -> void * {
+		return int(p_type) == p_element && p_buffer.size() >= p_count ? &p_buffer : nullptr;
+	};
+	switch (p_value.get_type()) {
+		case Variant::ARRAY: {
+			ArrayPrivate *data = get_storage(VariantInternalAccessor<Array>::get(&p_value));
+			if (!data->is_native() || (p_write && data->read_only)) {
+				return nullptr;
+			}
+			return data->visit([&](auto &p_buffer) { return checked(p_buffer, data->typed.type); });
+		}
+		case Variant::PACKED_INT64_ARRAY:
+			return checked(*VariantInternal::get_int64_array(&p_value), Variant::INT);
+		case Variant::PACKED_FLOAT64_ARRAY:
+			return checked(*VariantInternal::get_float64_array(&p_value), Variant::FLOAT);
+		case Variant::PACKED_VECTOR2_ARRAY:
+			return checked(*VariantInternal::get_vector2_array(&p_value), Variant::VECTOR2);
+		case Variant::PACKED_VECTOR3_ARRAY:
+			return checked(*VariantInternal::get_vector3_array(&p_value), Variant::VECTOR3);
+		default:
+			return nullptr;
 	}
-	if (p_op == Loop::SUM) {
-		const T *src = p_src.ptr();
-		T sum = VariantInternalAccessor<T>::get(&r_result);
+}
+
+template <typename T>
+static void execute_array_step(const ArrayStorage::Step &p_step, const ArrayLoopBuffers &p_buffers, int64_t p_count) {
+	using Loop = ArrayStorage::Loop;
+	const Vector<T> &source = *static_cast<const Vector<T> *>(p_buffers.src);
+	if (p_step.op == Loop::SUM) {
+		const T *src = source.ptr();
+		T sum = VariantInternalAccessor<T>::get(p_step.dst);
 		for (int64_t i = 0; i < p_count; i++) {
 			if constexpr (std::is_same_v<T, int64_t>) {
 				sum = int64_t(uint64_t(sum) + uint64_t(src[i]));
 			} else {
-				sum += src[i]; // Preserve left-to-right reduction order.
+				sum += src[i];
 			}
 		}
-		VariantInternalAccessor<T>::set(&r_result, sum);
-		return true;
+		VariantInternalAccessor<T>::set(p_step.dst, sum);
+		return;
 	}
-	if (!p_dst || p_count > p_dst->size()) {
-		return false;
-	}
-	if (p_op == Loop::COPY) {
-		T *dst = p_dst->ptrw();
-		const T *src = p_src.ptr(); // After detachment, including shared aliases.
+	T *dst = static_cast<Vector<T> *>(p_buffers.dst)->ptrw();
+	const T *src = source.ptr();
+	if (p_step.op == Loop::COPY) {
 		for (int64_t i = 0; i < p_count; i++) {
 			dst[i] = src[i];
 		}
-		return true;
-	}
-	if constexpr (!std::is_same_v<T, int64_t>) {
-		if (p_op == Loop::ADD_SCALED && p_scale.get_type() == Variant::FLOAT) {
-			const double scale = *VariantInternal::get_float(&p_scale);
-			T *dst = p_dst->ptrw();
-			const T *src = p_src.ptr();
+	} else if (p_step.op == Loop::ADD || p_step.op == Loop::SUBTRACT) {
+		const bool add = p_step.op == Loop::ADD;
+		for (int64_t i = 0; i < p_count; i++) {
+			if constexpr (std::is_same_v<T, int64_t>) {
+				dst[i] = int64_t(add ? uint64_t(dst[i]) + uint64_t(src[i]) : uint64_t(dst[i]) - uint64_t(src[i]));
+			} else {
+				dst[i] = add ? dst[i] + src[i] : dst[i] - src[i];
+			}
+		}
+	} else if constexpr (!std::is_same_v<T, int64_t>) {
+		const double scale = *VariantInternal::get_float(p_step.scale);
+		if (p_step.op == Loop::SCALE) {
+			for (int64_t i = 0; i < p_count; i++) {
+				dst[i] = src[i] * scale;
+			}
+		} else if (p_step.op == Loop::ADD_SCALED) {
 			for (int64_t i = 0; i < p_count; i++) {
 				const T delta = src[i] * scale;
 				dst[i] += delta;
 			}
-			return true;
+		} else {
+			for (int64_t i = 0; i < p_count; i++) {
+				const T delta = src[i] * scale;
+				dst[i] -= delta;
+			}
 		}
 	}
-	return false;
 }
 
-bool ArrayStorage::try_loop(Variant &r_dst, const Variant &p_src, const Variant &p_scale, int64_t p_count, Loop p_op, int p_element) {
+bool ArrayStorage::try_program(const Step *p_steps, int p_size, int64_t p_count) {
 	if (p_count <= 0) {
 		return true;
 	}
-	const bool sum = p_op == Loop::SUM;
-	if (sum ? int(r_dst.get_type()) != p_element : r_dst.get_type() != p_src.get_type()) {
-		return false;
-	}
-	if (p_src.get_type() == Variant::ARRAY) {
-		ArrayPrivate *src = get_storage(VariantInternalAccessor<Array>::get(&p_src));
-		ArrayPrivate *dst = sum ? nullptr : get_storage(VariantInternalAccessor<Array>::get(&r_dst));
-		if (!src->is_native() || int(src->typed.type) != p_element ||
-				(dst && (!dst->is_native() || dst->read_only || dst->typed.type != src->typed.type))) {
+	// Preflight the entire program before touching any destination. A miss
+	// must be free to execute the original bytecode from the first element.
+	ArrayLoopBuffers buffers[MAX_STEPS];
+	for (int i = 0; i < p_size; i++) {
+		const Step &step = p_steps[i];
+		buffers[i].src = resolve_array_buffer(*step.src, step.element, p_count, false);
+		if (!buffers[i].src) {
 			return false;
 		}
-		auto run = [&](auto p_member) {
-			return run_array_loop(src->*p_member, dst ? &(dst->*p_member) : nullptr, r_dst, p_scale, p_count, p_op);
-		};
-		switch (src->typed.type) {
-			case Variant::INT:
-				return run(&ArrayPrivate::integers);
-			case Variant::FLOAT:
-				return run(&ArrayPrivate::floats);
-			case Variant::VECTOR2:
-				return run(&ArrayPrivate::vectors2);
-			case Variant::VECTOR3:
-				return run(&ArrayPrivate::vectors3);
-			default:
+		if (step.op == Loop::SUM) {
+			if (int(step.dst->get_type()) != step.element) {
 				return false;
+			}
+			continue;
+		}
+		buffers[i].dst = resolve_array_buffer(*step.dst, step.element, p_count, true);
+		if (!buffers[i].dst) {
+			return false;
+		}
+		if ((step.op == Loop::ADD_SCALED || step.op == Loop::SUBTRACT_SCALED || step.op == Loop::SCALE) &&
+				(step.element == Variant::INT || step.scale->get_type() != Variant::FLOAT)) {
+			return false;
 		}
 	}
-
-	auto packed = [&](const auto &p_buffer, Variant::Type p_type) {
-		using Buffer = std::decay_t<decltype(p_buffer)>;
-		return p_element == int(p_type) && run_array_loop(p_buffer, sum ? nullptr : &VariantInternalAccessor<Buffer>::get(&r_dst), r_dst, p_scale, p_count, p_op);
-	};
-	switch (p_src.get_type()) {
-		case Variant::PACKED_INT64_ARRAY:
-			return packed(*VariantInternal::get_int64_array(&p_src), Variant::INT);
-		case Variant::PACKED_FLOAT64_ARRAY:
-			return packed(*VariantInternal::get_float64_array(&p_src), Variant::FLOAT);
-		case Variant::PACKED_VECTOR2_ARRAY:
-			return packed(*VariantInternal::get_vector2_array(&p_src), Variant::VECTOR2);
-		case Variant::PACKED_VECTOR3_ARRAY:
-			return packed(*VariantInternal::get_vector3_array(&p_src), Variant::VECTOR3);
-		default:
-			return false;
+	// The compiler permits only index i, invariant factors and independent
+	// reductions. Statements at distinct indices commute, even for aliases.
+	for (int i = 0; i < p_size; i++) {
+		const Step &step = p_steps[i];
+		switch (step.element) {
+			case Variant::INT:
+				execute_array_step<int64_t>(step, buffers[i], p_count);
+				break;
+			case Variant::FLOAT:
+				execute_array_step<double>(step, buffers[i], p_count);
+				break;
+			case Variant::VECTOR2:
+				execute_array_step<Vector2>(step, buffers[i], p_count);
+				break;
+			case Variant::VECTOR3:
+				execute_array_step<Vector3>(step, buffers[i], p_count);
+				break;
+		}
 	}
+	return true;
 }
 
 void ArrayStorage::get_indexed(const Array &p_array, int64_t p_index, Variant *r_value, bool *r_oob) {
