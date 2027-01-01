@@ -63,9 +63,9 @@ static _FORCE_INLINE_ Node3D *get_exact_node_3d(Object *p_object) {
 	return (!instance || instance->get_language() == GDScriptLanguage::get_singleton()) ? node : nullptr;
 }
 
-static _FORCE_INLINE_ bool can_publish_position(const Variant &p_target, bool p_grouped) {
+static _FORCE_INLINE_ bool can_publish_position(const Variant &p_target, const GDType *p_node_type, bool p_grouped) {
 	Object *object = VariantInternalAccessor<Object *>::get(&p_target);
-	if (&object->get_gdtype() != &Node3D::get_gdtype_static()) {
+	if (&object->get_gdtype() != p_node_type) {
 		return false;
 	}
 	Node3D *node = static_cast<Node3D *>(object);
@@ -108,10 +108,11 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 	static Rejection rejections[64];
 	const uintptr_t key = reinterpret_cast<uintptr_t>(actors.id());
 	Rejection &hint = rejections[(key >> 4) % 64];
+	const GDType *node_type = &Node3D::get_gdtype_static();
 	int limit = int(p_count);
 	if (hint.key == key && hint.index >= 0) {
 		const int i = hint.index;
-		if (i < limit && (!ObjectDBBatch::validate_non_ref_objects(targets.ptr() + i, 1) || !can_publish_position(targets[i], grouped))) {
+		if (i < limit && (!ObjectDBBatch::validate_non_ref_objects(targets.ptr() + i, 1) || !can_publish_position(targets[i], node_type, grouped))) {
 			limit = i;
 		} else {
 			// The node recovered, was replaced or left this iteration range.
@@ -125,7 +126,7 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 		return false;
 	}
 	for (int i = 0; i < limit; i++) {
-		if (!can_publish_position(targets[i], grouped)) {
+		if (!can_publish_position(targets[i], node_type, grouped)) {
 			hint = { key, i };
 			limit = i;
 			break;
