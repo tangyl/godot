@@ -37,6 +37,12 @@
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(GODOT_USE_TRACY) && !defined(GODOT_USE_PERFETTO) && !defined(GODOT_USE_INSTRUMENTS)
+#define GDSCRIPT_DIRECT_LEAF
+#include "scene/2d/node_2d.h"
+#include "scene/main/scene_tree.h"
+#endif
+
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(_3D_DISABLED)
 #include "core/core_string_names.h"
 #include "scene/3d/node_3d.h"
@@ -512,6 +518,22 @@ void (*type_init_function_table[])(Variant *) = {
 
 #define METHOD_CALL_ON_NULL_VALUE_ERROR(method_pointer) "Cannot call method '" + (method_pointer)->get_name() + "' on a null value."
 #define METHOD_CALL_ON_FREED_INSTANCE_ERROR(method_pointer) "Cannot call method '" + (method_pointer)->get_name() + "' on a previously freed instance."
+
+#ifdef GDSCRIPT_DIRECT_LEAF
+// Only these exact engine classes use the ordinary Object::callp path.
+// Native subclasses, extension instances and RefCounted owners keep dispatch.
+static _FORCE_INLINE_ bool can_call_leaf_directly(Object *p_owner) {
+	if (!p_owner) {
+		return false;
+	}
+	const GDType *type = &p_owner->get_gdtype();
+	return type == &Node::get_gdtype_static() || type == &Node2D::get_gdtype_static() ||
+#ifndef _3D_DISABLED
+			type == &Node3D::get_gdtype_static() ||
+#endif
+			type == &SceneTree::get_gdtype_static();
+}
+#endif
 
 // Scratch space is local to an arithmetic region. Native slots are loaded
 // at entry or defined by an earlier instruction, and never own references.
@@ -2331,6 +2353,9 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 			OPCODE(OPCODE_CALL_RETURN)
 			OPCODE(OPCODE_CALL) {
 				bool call_ret = (_code_ptr[ip]) != OPCODE_CALL;
+#ifdef GDSCRIPT_DIRECT_LEAF
+				const bool ordinary_return = _code_ptr[ip] == OPCODE_CALL_RETURN;
+#endif
 #ifdef DEBUG_ENABLED
 				bool call_async = (_code_ptr[ip]) == OPCODE_CALL_ASYNC;
 #endif
@@ -2365,8 +2390,30 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				Callable::CallError err;
 				if (call_ret) {
 					GET_INSTRUCTION_ARG(ret, argc + 1);
-					base->callp(*methodname, (const Variant **)argptrs, argc, temp_ret, err);
-					*ret = temp_ret;
+#ifdef GDSCRIPT_DIRECT_LEAF
+					// Re-resolve against the live instance. Do not cache function
+					// pointers across reloads or bypass inherited dispatch. Special
+					// methods may have work before GDScriptInstance::callp.
+					bool completed = false;
+					if (ordinary_return && base == &stack[ADDR_STACK_SELF] && p_instance && call_depth < MAX_CALL_DEPTH &&
+							base->get_type() == Variant::OBJECT && *methodname != SNAME("_ready") && *methodname != SNAME("free")) {
+						Object *owner = *VariantInternal::get_object(base);
+						if (can_call_leaf_directly(owner) && owner->get_script_instance() == p_instance && p_instance->script.ptr() == _script && _script->valid) {
+							GDScriptFunction *const *target = _script->member_functions.getptr(*methodname);
+							if (target && !(*target)->unboxed_leaf.is_empty() && (*target)->_argument_count == argc &&
+									(ret->get_type() == Variant::NIL || ret->get_type() == (*target)->return_type.builtin_type)) {
+								// The leaf cannot call out. All operands are read before
+								// writing the caller's return slot, including aliased inputs.
+								completed = (*target)->_try_call_unboxed(nullptr, (const Variant **)argptrs, *ret);
+							}
+						}
+					}
+					if (!completed)
+#endif
+					{
+						base->callp(*methodname, (const Variant **)argptrs, argc, temp_ret, err);
+						*ret = temp_ret;
+					}
 #ifdef DEBUG_ENABLED
 					if (ret->get_type() == Variant::NIL) {
 						if (base_type == Variant::OBJECT) {
