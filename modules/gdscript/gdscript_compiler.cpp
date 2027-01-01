@@ -3460,6 +3460,20 @@ Error GDScriptCompiler::_compile_class(GDScript *p_script, const GDScriptParser:
 	}
 #endif //DEBUG_ENABLED
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	// All member functions are available now, including forward references.
+	// Reject ordinary self calls before doing a second method lookup.
+	for (const KeyValue<StringName, GDScriptFunction *> &entry : p_script->member_functions) {
+		GDScriptFunction *caller = entry.value;
+		for (int i = 0; i < caller->_global_names_count; i++) {
+			GDScriptFunction *const *target = p_script->member_functions.getptr(caller->_global_names_ptr[i]);
+			if (target && !(*target)->unboxed_leaf.is_empty()) {
+				caller->leaf_name_mask |= uint64_t(1) << (i & 63);
+			}
+		}
+	}
+#endif
+
 	has_static_data = p_class->has_static_data;
 
 	for (const GDScriptParser::ClassNode::Member &member : p_class->members) {

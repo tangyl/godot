@@ -2395,7 +2395,8 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 					// pointers across reloads or bypass inherited dispatch. Special
 					// methods may have work before GDScriptInstance::callp.
 					bool completed = false;
-					if (ordinary_return && base == &stack[ADDR_STACK_SELF] && p_instance && call_depth < MAX_CALL_DEPTH &&
+					if (ordinary_return && (leaf_name_mask & (uint64_t(1) << (methodname_idx & 63))) &&
+							base == &stack[ADDR_STACK_SELF] && p_instance && call_depth < MAX_CALL_DEPTH &&
 							base->get_type() == Variant::OBJECT && *methodname != SNAME("_ready") && *methodname != SNAME("free")) {
 						Object *owner = *VariantInternal::get_object(base);
 						if (can_call_leaf_directly(owner) && owner->get_script_instance() == p_instance && p_instance->script.ptr() == _script && _script->valid) {
