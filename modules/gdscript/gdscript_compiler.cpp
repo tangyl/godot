@@ -597,6 +597,25 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 		}
 		return local ? *local : Address();
 	};
+	// Evaluating a chained bound can create a temporary RefCounted whose
+	// destruction runs user code when the loop body reuses a slot. A slot
+	// need not appear in the pending-clear list to be reused (notably in
+	// 4.7). Only optimize simple counts and size() on a plain array.
+	if (!bound->is_constant && resolve(bound).mode == Address::NIL) {
+		if (bound->type != Node::CALL) {
+			return -1;
+		}
+		const auto *call = static_cast<const GDScriptParser::CallNode *>(bound);
+		if (call->is_super || call->get_callee_type() != Node::SUBSCRIPT || call->function_name != SNAME("size") || !call->arguments.is_empty()) {
+			return -1;
+		}
+		const auto *sub = static_cast<const GDScriptParser::SubscriptNode *>(call->callee);
+		const Address container = resolve(sub->base);
+		if (!sub->is_attribute || container.type.kind != GDScriptDataType::BUILTIN ||
+				(container.type.builtin_type != Variant::ARRAY && container.type.builtin_type < Variant::PACKED_BYTE_ARRAY)) {
+			return -1;
+		}
+	}
 	auto indexed = [&](const Expr *p_expr) -> Address {
 		if (p_expr->type != Node::SUBSCRIPT) {
 			return Address();

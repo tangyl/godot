@@ -802,6 +802,12 @@ void GDScriptByteCodeGenerator::write_end_ternary() {
 }
 
 int GDScriptByteCodeGenerator::write_leaf_recurrence(bool p_range, const Address &p_dst, const Address &p_src, const Address &p_scale, int p_method) {
+	// A chained count expression can leave a RefCounted alive until
+	// clear_temporaries() at body entry. Its destructor may run script or
+	// change the operands. Keep normal cleanup and zero-trip behavior.
+	if (!temporaries_pending_clear.is_empty()) {
+		return -1;
+	}
 	append_opcode(GDScriptFunction::OPCODE_LEAF_RECURRENCE);
 	append(p_range ? for_range_to_variables.back()->get() : for_container_variables.back()->get());
 	append(p_dst);
@@ -815,6 +821,10 @@ int GDScriptByteCodeGenerator::write_leaf_recurrence(bool p_range, const Address
 }
 
 int GDScriptByteCodeGenerator::write_position_loop(bool p_range, const Address &p_targets, const Address &p_source) {
+	// Do not jump over cleanup of temporaries from the loop bound.
+	if (!temporaries_pending_clear.is_empty()) {
+		return -1;
+	}
 	append_opcode(GDScriptFunction::OPCODE_PUBLISH_POSITIONS);
 	append(p_range ? for_range_to_variables.back()->get() : for_container_variables.back()->get());
 	append(p_targets);
@@ -825,6 +835,10 @@ int GDScriptByteCodeGenerator::write_position_loop(bool p_range, const Address &
 }
 
 int GDScriptByteCodeGenerator::write_array_loop(bool p_range, const LocalVector<ArrayStep> &p_steps) {
+	// Do not jump over cleanup of temporaries from the loop bound.
+	if (!temporaries_pending_clear.is_empty()) {
+		return -1;
+	}
 	append_opcode(GDScriptFunction::OPCODE_ARRAY_LOOP);
 	append(p_range ? for_range_to_variables.back()->get() : for_container_variables.back()->get());
 	append(int(p_steps.size()));
