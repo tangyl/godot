@@ -243,6 +243,9 @@ public:
 
 	Ref<World3D> get_world_3d() const;
 
+	// The cached GDType alone may expose the native base during predelete cleanup.
+	_FORCE_INLINE_ bool has_extension_instance() const { return _get_extension() != nullptr; }
+
 	void set_position(const Vector3 &p_position);
 
 	void set_rotation_edit_mode(RotationEditMode p_mode);

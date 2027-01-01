@@ -36,6 +36,50 @@
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(_3D_DISABLED)
+#include "core/core_string_names.h"
+#include "scene/3d/node_3d.h"
+
+// Only specialize the exact native type. A native subclass or GDExtension
+// may provide its own binding or intercept get/set before the native access.
+static _FORCE_INLINE_ Node3D *get_exact_node_3d(Object *p_object) {
+	if (!p_object || &p_object->get_gdtype() != &Node3D::get_gdtype_static()) {
+		return nullptr;
+	}
+	Node3D *node = static_cast<Node3D *>(p_object);
+	if (node->has_extension_instance()) {
+		return nullptr;
+	}
+	ScriptInstance *instance = node->get_script_instance();
+	return (!instance || instance->get_language() == GDScriptLanguage::get_singleton()) ? node : nullptr;
+}
+
+// Named accesses must offer scripts the same interception as Object::get/set.
+// Keep temporary Variants out of the computed-goto dispatch scope.
+static _FORCE_INLINE_ Variant get_node_position(Node3D *p_node, const StringName &p_name) {
+	Variant ret;
+	if (ScriptInstance *instance = p_node->get_script_instance()) {
+		if (instance->get(p_name, ret)) {
+			return ret;
+		}
+	}
+	return p_node->get_position();
+}
+
+static _FORCE_INLINE_ void set_node_position(Node3D *p_node, const StringName &p_name, const Variant &p_value) {
+	ScriptInstance *instance = p_node->get_script_instance();
+	if (instance && instance->set(p_name, p_value)) {
+		return;
+	}
+	// A script callback can modify the RHS if it aliases a member slot.
+	if (unlikely(p_value.get_type() != Variant::VECTOR3)) {
+		ClassDB::set_property(p_node, p_name, p_value);
+		return;
+	}
+	p_node->set_position(*VariantInternal::get_vector3(&p_value));
+}
+#endif
+
 #ifdef DEBUG_ENABLED
 
 static bool _profile_count_as_native(const Object *p_base_obj, const StringName &p_methodname) {
@@ -1335,6 +1379,21 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 				GD_ERR_BREAK(indexname < 0 || indexname >= _global_names_count);
 				const StringName *index = &_global_names_ptr[indexname];
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(_3D_DISABLED)
+				if (*index == CoreStringName(position) && value->get_type() == Variant::VECTOR3) {
+					if (Object *object = dst->get_validated_object()) {
+						if (Node3D *node = get_exact_node_3d(object)) {
+							set_node_position(node, *index, *value);
+						} else {
+							// Reuse the validated object for the normal named access.
+							bool accepted;
+							object->set(*index, *value, &accepted);
+						}
+						ip += 4;
+						DISPATCH_OPCODE;
+					}
+				}
+#endif
 
 				bool valid;
 				dst->set_named(*index, *value, valid);
@@ -1387,6 +1446,21 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 				GD_ERR_BREAK(indexname < 0 || indexname >= _global_names_count);
 				const StringName *index = &_global_names_ptr[indexname];
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(_3D_DISABLED)
+				if (*index == CoreStringName(position)) {
+					if (Object *object = src->get_validated_object()) {
+						if (Node3D *node = get_exact_node_3d(object)) {
+							*dst = get_node_position(node, *index);
+						} else {
+							// Reuse the validated object for the normal named access.
+							bool accepted;
+							*dst = object->get(*index, &accepted);
+						}
+						ip += 4;
+						DISPATCH_OPCODE;
+					}
+				}
+#endif
 
 				bool valid;
 #ifdef DEBUG_ENABLED
@@ -1428,6 +1502,15 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				int indexname = _code_ptr[ip + 2];
 				GD_ERR_BREAK(indexname < 0 || indexname >= _global_names_count);
 				const StringName *index = &_global_names_ptr[indexname];
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(_3D_DISABLED)
+				if (*index == CoreStringName(position) && src->get_type() == Variant::VECTOR3) {
+					if (Node3D *node = get_exact_node_3d(p_instance->owner)) {
+						node->set_position(*VariantInternal::get_vector3(src));
+						ip += 3;
+						DISPATCH_OPCODE;
+					}
+				}
+#endif
 
 				bool valid;
 #ifndef DEBUG_ENABLED
@@ -1452,6 +1535,15 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				int indexname = _code_ptr[ip + 2];
 				GD_ERR_BREAK(indexname < 0 || indexname >= _global_names_count);
 				const StringName *index = &_global_names_ptr[indexname];
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(_3D_DISABLED)
+				if (*index == CoreStringName(position)) {
+					if (Node3D *node = get_exact_node_3d(p_instance->owner)) {
+						*dst = node->get_position();
+						ip += 3;
+						DISPATCH_OPCODE;
+					}
+				}
+#endif
 #ifndef DEBUG_ENABLED
 				ClassDB::get_property(p_instance->owner, *index, *dst);
 #else
