@@ -412,7 +412,7 @@ struct GDScriptCompiler::UnboxedArithmeticBuilder {
 	// Leaf format: result register, constant count, one exact type per
 	// parameter, [register, pool index] for constants, then arithmetic ops.
 	Vector<int> build_leaf(const GDScriptParser::FunctionNode *p_func, const GDScriptDataType &p_return) {
-		if (p_return.kind != GDScriptDataType::BUILTIN || (p_return.builtin_type != Variant::INT && p_return.builtin_type != Variant::FLOAT)) {
+		if (p_return.kind != GDScriptDataType::BUILTIN || (p_return.builtin_type != Variant::INT && p_return.builtin_type != Variant::FLOAT && p_return.builtin_type != Variant::VECTOR3)) {
 			return {};
 		}
 		const auto &statements = p_func->body->statements;
@@ -440,12 +440,6 @@ struct GDScriptCompiler::UnboxedArithmeticBuilder {
 		if (result < 0 || body.is_empty() || slots[result].type != p_return.builtin_type) {
 			return {};
 		}
-		for (const Slot &s : slots) {
-			if (s.type == Variant::VECTOR3) {
-				return {};
-			}
-		}
-
 		Vector<int> program;
 		program.push_back(result);
 		program.push_back(0);

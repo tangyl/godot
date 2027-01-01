@@ -613,8 +613,10 @@ _NO_INLINE_ bool GDScriptFunction::_try_call_unboxed(const Variant **p_args, Var
 	VariantInternal::initialize(&r_result, return_type.builtin_type);
 	if (return_type.builtin_type == Variant::INT) {
 		*VariantInternal::get_int(&r_result) = int64_t(regs.integers[result]);
-	} else {
+	} else if (return_type.builtin_type == Variant::FLOAT) {
 		*VariantInternal::get_float(&r_result) = regs.floats[result];
+	} else {
+		*VariantInternal::get_vector3(&r_result) = regs.vectors[result].get();
 	}
 	return true;
 }
