@@ -661,6 +661,7 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 		Address src;
 		Address scale;
 		Loop op;
+		int method = -1;
 		if (dst.mode == Address::NIL) {
 			dst = resolve(assign->assignee);
 			src = indexed(rhs);
@@ -669,6 +670,34 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 				return -1;
 			}
 			op = Loop::SUM;
+		} else if (rhs->type == Node::CALL) {
+			// Only bare self calls with an exact, side-effect-free argument
+			// list are candidates. The live leaf is checked by the VM.
+			const auto *call = static_cast<const GDScriptParser::CallNode *>(rhs);
+			const StringName &name = call->function_name;
+			if (assign->operation != Assignment::OP_NONE || call->is_super || call->is_static ||
+					codegen.is_static || (codegen.function_node && codegen.function_node->is_static) ||
+					call->get_callee_type() != Node::IDENTIFIER || (call->arguments.size() != 2 && call->arguments.size() != 3) ||
+					name == SNAME("new") || name == SNAME("_ready") || name == SNAME("free") ||
+					GDScriptParser::get_builtin_type(name) < Variant::VARIANT_MAX || Variant::has_utility_function(name) ||
+					GDScriptUtilityFunctions::function_exists(name) || ClassDB::has_method(codegen.script->native->get_name(), name) ||
+					!same(dst, indexed(call->arguments[0]))) {
+				return -1;
+			}
+			src = indexed(call->arguments[1]);
+			if (element(dst) != element(src) || dst.type.builtin_type != src.type.builtin_type) {
+				return -1;
+			}
+			if (call->arguments.size() == 3) {
+				scale = factor(call->arguments[2]);
+				if (element(dst) == Variant::INT || scale.type.kind != GDScriptDataType::BUILTIN || scale.type.builtin_type != Variant::FLOAT) {
+					return -1;
+				}
+				op = Loop::ADD_SCALED;
+			} else {
+				op = Loop::ADD;
+			}
+			method = codegen.generator->add_or_get_name(name);
 		} else {
 			if (assign->operation == Assignment::OP_NONE) {
 				op = Loop::COPY;
@@ -723,7 +752,7 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 				return -1;
 			}
 		}
-		steps.push_back({ dst, src, scale, int(op), int(element(src)) });
+		steps.push_back({ dst, src, scale, int(op), int(element(src)), method });
 	}
 	return codegen.generator->write_array_loop(p_range, steps);
 #endif
