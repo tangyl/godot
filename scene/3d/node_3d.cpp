@@ -114,6 +114,29 @@ void Node3D::_propagate_transform_changed(Node3D *p_origin) {
 		return;
 	}
 
+	// On the main thread outside group processing, the entire walk can
+	// use the non-atomic mask and queue notifications directly. Traverse
+	// children first as usual, recursing only for branches. A dirty child
+	// can still need a fresh notification, so never prune on dirty bits.
+	if (!data.node3d_children.is_empty() && !is_group_processing() && Thread::is_main_thread()) {
+		auto propagate_children = [](auto &&p_visit, Node3D *p_parent) -> void {
+			for (Node3D *child : p_parent->data.node3d_children) {
+				if (child->data.top_level || !child->is_inside_tree()) {
+					continue;
+				}
+				if (!child->data.node3d_children.is_empty()) {
+					p_visit(p_visit, child);
+				}
+				child->_notify_dirty();
+				child->data.dirty.st |= DIRTY_GLOBAL_TRANSFORM | DIRTY_GLOBAL_INTERPOLATED_TRANSFORM;
+			}
+		};
+		propagate_children(propagate_children, this);
+		_notify_dirty();
+		data.dirty.st |= DIRTY_GLOBAL_TRANSFORM | DIRTY_GLOBAL_INTERPOLATED_TRANSFORM;
+		return;
+	}
+
 	for (uint32_t n = 0; n < data.node3d_children.size(); n++) {
 		Node3D *s = data.node3d_children[n];
 
