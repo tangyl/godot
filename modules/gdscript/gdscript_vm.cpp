@@ -61,6 +61,44 @@ static _FORCE_INLINE_ Node3D *get_exact_node_3d(Object *p_object) {
 	return (!instance || instance->get_language() == GDScriptLanguage::get_singleton()) ? node : nullptr;
 }
 
+// Validate the complete batch before the first setter. All nodes must be
+// in the tree on the main thread, with no synchronous hooks that could
+// replace a later target, change the source, or reenter the script.
+static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_source, int64_t p_count) {
+	if (p_count <= 0) {
+		return true;
+	}
+	if (!Thread::is_main_thread() || p_targets.get_type() != Variant::ARRAY) {
+		return false;
+	}
+	const Array &actors = VariantInternalAccessor<Array>::get(&p_targets);
+	if (actors.get_typed_builtin() != Variant::OBJECT || actors.get_typed_class_name() != SNAME("Node3D") ||
+			actors.size() < p_count) {
+		return false;
+	}
+	const Vector3 *positions = ArrayStorage::borrow_vector3_data(p_source, p_count);
+	if (!positions) {
+		return false;
+	}
+	const Span<Variant> targets = actors.span();
+	for (int64_t i = 0; i < p_count; i++) {
+		Object *object = targets[i].get_validated_object();
+		if (!object || object->get_script_instance() || object != *VariantInternal::get_object(&targets[i])) {
+			return false;
+		}
+		Node3D *node = get_exact_node_3d(object);
+		if (!node || !node->is_accessible_from_caller_thread() || !node->is_inside_tree() || node->is_local_transform_notification_enabled()) {
+			return false;
+		}
+	}
+	// Preserve ordering and duplicates, propagation to children, the
+	// deferred transform notification list and interpolation bookkeeping.
+	for (int64_t i = 0; i < p_count; i++) {
+		VariantInternalAccessor<Node3D *>::get(&targets[i])->set_position(positions[i]);
+	}
+	return true;
+}
+
 // Named accesses must offer scripts the same interception as Object::get/set.
 // Keep temporary Variants out of the computed-goto dispatch scope.
 static _FORCE_INLINE_ Variant get_node_position(Node3D *p_node, const StringName &p_name) {
@@ -309,6 +347,7 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_OPERATOR_VALIDATED, \
 		&&OPCODE_ADD_VECTOR3, \
 		&&OPCODE_SCALE_VECTOR3, \
+		&&OPCODE_PUBLISH_POSITIONS, \
 		&&OPCODE_ARRAY_LOOP, \
 		&&OPCODE_UNBOXED_LOOP, \
 		&&OPCODE_ADD_SCALED_VECTOR3, \
@@ -1238,6 +1277,22 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 				*VariantInternal::get_vector3(dst) = *VariantInternal::get_vector3(a) * *VariantInternal::get_float(b);
 				ip += 4;
+			}
+			DISPATCH_OPCODE;
+
+			OPCODE(OPCODE_PUBLISH_POSITIONS) {
+				CHECK_SPACE(5);
+#if defined(GDSCRIPT_DIRECT_LEAF) && !defined(_3D_DISABLED)
+				GET_VARIANT_PTR(count, 0);
+				GET_VARIANT_PTR(targets, 1);
+				GET_VARIANT_PTR(source, 2);
+				if (count->get_type() == Variant::INT && publish_node_positions(*targets, *source, *VariantInternal::get_int(count))) {
+					ip = _code_ptr[ip + 4];
+				} else
+#endif
+				{
+					ip += 5;
+				}
 			}
 			DISPATCH_OPCODE;
 
