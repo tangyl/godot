@@ -1347,6 +1347,21 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 
 				GDScriptCodeGenerator::Address to_assign;
 				bool has_operation = assignment->operation != GDScriptParser::AssignmentNode::OP_NONE;
+				// The validated vector add/subtract evaluators read both operands
+				// before storing their same-type result. A local has no setter.
+				if (has_operation && !assignment->use_conversion_assign &&
+						target.mode == GDScriptCodeGenerator::Address::LOCAL_VARIABLE &&
+						target.type.kind == GDScriptDataType::BUILTIN && assigned_value.type.kind == GDScriptDataType::BUILTIN &&
+						target.type.builtin_type == assigned_value.type.builtin_type &&
+						(target.type.builtin_type == Variant::VECTOR2 || target.type.builtin_type == Variant::VECTOR3 || target.type.builtin_type == Variant::VECTOR4) &&
+						(assignment->variant_op == Variant::OP_ADD || assignment->variant_op == Variant::OP_SUBTRACT)) {
+					gen->write_binary_operator(target, assignment->variant_op, target, assigned_value);
+					if (assigned_value.mode == GDScriptCodeGenerator::Address::TEMPORARY) {
+						gen->pop_temporary();
+					}
+					return GDScriptCodeGenerator::Address();
+				}
+
 				if (has_operation) {
 					// Perform operation.
 					GDScriptCodeGenerator::Address op_result = codegen.add_temporary(_gdtype_from_datatype(assignment->type_constraint, codegen.script));
