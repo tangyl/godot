@@ -268,6 +268,7 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_OPERATOR_VALIDATED, \
 		&&OPCODE_ADD_VECTOR3, \
 		&&OPCODE_SCALE_VECTOR3, \
+		&&OPCODE_UNBOXED_LOOP, \
 		&&OPCODE_ADD_SCALED_VECTOR3, \
 		&&OPCODE_GET_PACKED_VECTOR3, \
 		&&OPCODE_SET_PACKED_VECTOR3, \
@@ -511,6 +512,70 @@ void (*type_init_function_table[])(Variant *) = {
 
 #define METHOD_CALL_ON_NULL_VALUE_ERROR(method_pointer) "Cannot call method '" + (method_pointer)->get_name() + "' on a null value."
 #define METHOD_CALL_ON_FREED_INSTANCE_ERROR(method_pointer) "Cannot call method '" + (method_pointer)->get_name() + "' on a previously freed instance."
+
+// Keep native scratch space off the normal VM call frame. No Variant or
+// reference-counted operand can be observed between entry and write-back.
+static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count, const int *p_bindings, int p_binding_count, const int *p_end) {
+	using Loop = GDScriptFunction::UnboxedLoop;
+	const int *body = p_bindings + p_binding_count * Loop::BINDING_WORDS;
+	uint64_t integers[Loop::MAX_SLOTS];
+	double floats[Loop::MAX_SLOTS];
+
+	for (const int *b = p_bindings; b < body; b += Loop::BINDING_WORDS) {
+		const Variant *src = &p_bases[b[0] >> GDScriptFunction::ADDR_BITS][b[0] & GDScriptFunction::ADDR_MASK];
+		switch (b[1]) {
+			case Variant::INT:
+				integers[b[2]] = *VariantInternal::get_int(src);
+				break;
+			case Variant::FLOAT:
+				floats[b[2]] = *VariantInternal::get_float(src);
+				break;
+		}
+	}
+	for (int64_t i = 0; i < p_count; i++) {
+		integers[0] = i;
+		for (const int *ins = body; ins < p_end; ins += Loop::OP_WORDS) {
+			const int d = ins[1];
+			const int a = ins[2];
+			const int b = ins[3];
+			switch (ins[0]) {
+				// Unsigned arithmetic keeps the low 64 bits without signed overflow.
+				case Loop::IADD:
+					integers[d] = integers[a] + integers[b];
+					break;
+				case Loop::ISUB:
+					integers[d] = integers[a] - integers[b];
+					break;
+				case Loop::IMUL:
+					integers[d] = integers[a] * integers[b];
+					break;
+				case Loop::FADD:
+					floats[d] = floats[a] + floats[b];
+					break;
+				case Loop::FSUB:
+					floats[d] = floats[a] - floats[b];
+					break;
+				case Loop::FMUL:
+					floats[d] = floats[a] * floats[b];
+					break;
+			}
+		}
+	}
+	for (const int *b = p_bindings; b < body; b += Loop::BINDING_WORDS) {
+		if (!b[3]) {
+			continue;
+		}
+		Variant *dst = &p_bases[GDScriptFunction::ADDR_TYPE_STACK][b[0] & GDScriptFunction::ADDR_MASK];
+		switch (b[1]) {
+			case Variant::INT:
+				*VariantInternal::get_int(dst) = int64_t(integers[b[2]]);
+				break;
+			case Variant::FLOAT:
+				*VariantInternal::get_float(dst) = floats[b[2]];
+				break;
+		}
+	}
+}
 
 // Initialize a new stack slot without dispatching through Variant::reference.
 // Only used for exact, trivially copyable, inline builtin arguments.
@@ -942,6 +1007,20 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 				*VariantInternal::get_vector3(dst) = *VariantInternal::get_vector3(a) * *VariantInternal::get_float(b);
 				ip += 4;
+			}
+			DISPATCH_OPCODE;
+
+			OPCODE(OPCODE_UNBOXED_LOOP) {
+				CHECK_SPACE(4);
+				GET_VARIANT_PTR(count, 0);
+				const int binding_count = _code_ptr[ip + 2];
+				const int words = 4 + binding_count * UnboxedLoop::BINDING_WORDS + _code_ptr[ip + 3];
+				CHECK_SPACE(words);
+				const int64_t iterations = *VariantInternal::get_int(count);
+				if (iterations > 0) {
+					execute_unboxed_loop(variant_addresses, iterations, _code_ptr + ip + 4, binding_count, _code_ptr + ip + words);
+				}
+				ip += words;
 			}
 			DISPATCH_OPCODE;
 

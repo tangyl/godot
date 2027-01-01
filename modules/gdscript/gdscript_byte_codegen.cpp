@@ -801,6 +801,22 @@ void GDScriptByteCodeGenerator::write_end_ternary() {
 	ternary_result.pop_back();
 }
 
+void GDScriptByteCodeGenerator::write_unboxed_loop(const Address &p_count, const LocalVector<LoopBinding> &p_bindings, const LocalVector<int> &p_body) {
+	append_opcode(GDScriptFunction::OPCODE_UNBOXED_LOOP);
+	append(p_count);
+	append(int(p_bindings.size()));
+	append(int(p_body.size()));
+	for (const LoopBinding &binding : p_bindings) {
+		append(binding.address);
+		append(binding.address.type.builtin_type);
+		append(binding.reg);
+		append(int(binding.write_back));
+	}
+	for (int word : p_body) {
+		append(word);
+	}
+}
+
 void GDScriptByteCodeGenerator::write_add_scaled_vector3(const Address &p_target, const Address &p_vector, const Address &p_scale) {
 	append_opcode(GDScriptFunction::OPCODE_ADD_SCALED_VECTOR3);
 	append(p_target);

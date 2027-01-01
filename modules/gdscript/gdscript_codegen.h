@@ -33,6 +33,7 @@
 #include "gdscript_function.h"
 
 #include "core/string/string_name.h"
+#include "core/templates/local_vector.h"
 #include "core/variant/variant.h"
 
 class GDScriptCodeGenerator {
@@ -62,6 +63,12 @@ public:
 			address = p_address;
 			type = p_type;
 		}
+	};
+
+	struct LoopBinding {
+		Address address;
+		int reg;
+		bool write_back;
 	};
 
 	virtual uint32_t add_parameter(const StringName &p_name, bool p_is_optional, const GDScriptDataType &p_type) = 0;
@@ -104,6 +111,7 @@ public:
 	virtual void write_ternary_true_expr(const Address &p_expr) = 0;
 	virtual void write_ternary_false_expr(const Address &p_expr) = 0;
 	virtual void write_end_ternary() = 0;
+	virtual void write_unboxed_loop(const Address &p_count, const LocalVector<LoopBinding> &p_bindings, const LocalVector<int> &p_body) = 0;
 	virtual void write_add_scaled_vector3(const Address &p_target, const Address &p_vector, const Address &p_scale) = 0;
 	virtual bool try_write_add_indexed(const Address &p_target, const Address &p_index, const Address &p_source) = 0;
 	virtual void write_set(const Address &p_target, const Address &p_index, const Address &p_source) = 0;
