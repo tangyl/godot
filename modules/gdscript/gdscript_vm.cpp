@@ -520,6 +520,7 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 	const int *body = p_bindings + p_binding_count * Loop::BINDING_WORDS;
 	uint64_t integers[Loop::MAX_SLOTS];
 	double floats[Loop::MAX_SLOTS];
+	Vector3 vectors[Loop::MAX_SLOTS];
 
 	for (const int *b = p_bindings; b < body; b += Loop::BINDING_WORDS) {
 		const Variant *src = &p_bases[b[0] >> GDScriptFunction::ADDR_BITS][b[0] & GDScriptFunction::ADDR_MASK];
@@ -529,6 +530,9 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 				break;
 			case Variant::FLOAT:
 				floats[b[2]] = *VariantInternal::get_float(src);
+				break;
+			case Variant::VECTOR3:
+				vectors[b[2]] = *VariantInternal::get_vector3(src);
 				break;
 		}
 	}
@@ -558,6 +562,15 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 				case Loop::FMUL:
 					floats[d] = floats[a] * floats[b];
 					break;
+				case Loop::VADD:
+					vectors[d] = vectors[a] + vectors[b];
+					break;
+				case Loop::VSUB:
+					vectors[d] = vectors[a] - vectors[b];
+					break;
+				case Loop::VSCALE:
+					vectors[d] = vectors[a] * floats[b];
+					break;
 			}
 		}
 	}
@@ -572,6 +585,9 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 				break;
 			case Variant::FLOAT:
 				*VariantInternal::get_float(dst) = floats[b[2]];
+				break;
+			case Variant::VECTOR3:
+				*VariantInternal::get_vector3(dst) = vectors[b[2]];
 				break;
 		}
 	}
