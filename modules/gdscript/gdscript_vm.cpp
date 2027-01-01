@@ -554,7 +554,25 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 	const int *body = p_bindings + p_binding_count * Loop::BINDING_WORDS;
 	uint64_t integers[Loop::MAX_SLOTS];
 	double floats[Loop::MAX_SLOTS];
-	Vector3 vectors[Loop::MAX_SLOTS];
+	// Vector3's default constructor clears all three components, even for
+	// unused registers. Each register is loaded or defined before its first
+	// read, so materialize a Vector3 only when performing an operation.
+	struct VectorSlot {
+		real_t x;
+		real_t y;
+		real_t z;
+
+		_FORCE_INLINE_ Vector3 get() const {
+			return Vector3(x, y, z);
+		}
+
+		_FORCE_INLINE_ void set(const Vector3 &p_value) {
+			x = p_value.x;
+			y = p_value.y;
+			z = p_value.z;
+		}
+	};
+	VectorSlot vectors[Loop::MAX_SLOTS];
 
 	for (const int *b = p_bindings; b < body; b += Loop::BINDING_WORDS) {
 		const Variant *src = &p_bases[b[0] >> GDScriptFunction::ADDR_BITS][b[0] & GDScriptFunction::ADDR_MASK];
@@ -566,7 +584,7 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 				floats[b[2]] = *VariantInternal::get_float(src);
 				break;
 			case Variant::VECTOR3:
-				vectors[b[2]] = *VariantInternal::get_vector3(src);
+				vectors[b[2]].set(*VariantInternal::get_vector3(src));
 				break;
 		}
 	}
@@ -596,13 +614,13 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 					floats[d] = floats[a] * floats[b];
 					break;
 				case Loop::VADD:
-					vectors[d] = vectors[a] + vectors[b];
+					vectors[d].set(vectors[a].get() + vectors[b].get());
 					break;
 				case Loop::VSUB:
-					vectors[d] = vectors[a] - vectors[b];
+					vectors[d].set(vectors[a].get() - vectors[b].get());
 					break;
 				case Loop::VSCALE:
-					vectors[d] = vectors[a] * floats[b];
+					vectors[d].set(vectors[a].get() * floats[b]);
 					break;
 			}
 		}
@@ -624,12 +642,12 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 			}
 			floats[repeat[1]] = value;
 		} else {
-			Vector3 value = vectors[repeat[1]];
-			const Vector3 delta = vectors[repeat[3]];
+			Vector3 value = vectors[repeat[1]].get();
+			const Vector3 delta = vectors[repeat[3]].get();
 			for (int64_t i = 0; i < p_count; i++) {
 				value += delta;
 			}
-			vectors[repeat[1]] = value;
+			vectors[repeat[1]].set(value);
 		}
 	} else {
 		for (int64_t i = 0; i < p_count; i++) {
@@ -650,7 +668,7 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 				*VariantInternal::get_float(dst) = floats[b[2]];
 				break;
 			case Variant::VECTOR3:
-				*VariantInternal::get_vector3(dst) = vectors[b[2]];
+				*VariantInternal::get_vector3(dst) = vectors[b[2]].get();
 				break;
 		}
 	}
