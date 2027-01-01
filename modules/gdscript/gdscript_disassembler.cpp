@@ -960,6 +960,7 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 				incr = 5 + argc;
 			} break;
 
+			case OPCODE_CALL_SET_POSITION_VALIDATED:
 			case OPCODE_CALL_METHOD_BIND_VALIDATED_NO_RETURN: {
 				int instr_var_args = _code_ptr[++ip];
 

@@ -388,6 +388,7 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_CALL_NATIVE_STATIC_VALIDATED_RETURN, \
 		&&OPCODE_CALL_NATIVE_STATIC_VALIDATED_NO_RETURN, \
 		&&OPCODE_CALL_METHOD_BIND_VALIDATED_RETURN, \
+		&&OPCODE_CALL_SET_POSITION_VALIDATED, \
 		&&OPCODE_CALL_METHOD_BIND_VALIDATED_NO_RETURN, \
 		&&OPCODE_AWAIT, \
 		&&OPCODE_AWAIT_RESUME, \
@@ -3093,6 +3094,25 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 			}
 			DISPATCH_OPCODE;
 
+			OPCODE(OPCODE_CALL_SET_POSITION_VALIDATED) {
+#if defined(GDSCRIPT_DIRECT_LEAF) && !defined(_3D_DISABLED)
+				CHECK_SPACE(7);
+				GET_VARIANT_PTR(value, 1);
+				GET_VARIANT_PTR(base, 2);
+				GET_VARIANT_PTR(ret, 3);
+				// A reused return slot may own an object. Let the original handler
+				// clear it in the usual order before calling the native method.
+				if (ret->get_type() == Variant::NIL && base->get_type() == Variant::OBJECT && value->get_type() == Variant::VECTOR3) {
+					Node3D *node = VariantInternalAccessor<Node3D *>::get(base);
+					node->set_position(*VariantInternal::get_vector3(value));
+					ip += 7;
+					DISPATCH_OPCODE;
+				}
+#endif
+#if !defined(__GNUC__) && !defined(__clang__)
+				[[fallthrough]];
+#endif
+			}
 			OPCODE(OPCODE_CALL_METHOD_BIND_VALIDATED_NO_RETURN) {
 				LOAD_INSTRUCTION_ARGS
 				CHECK_SPACE(3 + instr_arg_count);

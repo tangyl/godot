@@ -1492,6 +1492,14 @@ void GDScriptByteCodeGenerator::write_call_method_bind_validated(const Address &
 	}
 
 	GDScriptFunction::Opcode code = p_method->has_return() ? GDScriptFunction::OPCODE_CALL_METHOD_BIND_VALIDATED_RETURN : GDScriptFunction::OPCODE_CALL_METHOD_BIND_VALIDATED_NO_RETURN;
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(_3D_DISABLED) && !defined(GODOT_USE_TRACY) && !defined(GODOT_USE_PERFETTO) && !defined(GODOT_USE_INSTRUMENTS)
+	// Only specialize the exact binding selected for a validated native call.
+	// Keep the argument layout and temporary bookkeeping intact for fallback.
+	if (!has_return && p_arguments.size() == 1 && p_method->get_name() == SNAME("set_position") &&
+			p_method == ClassDB::get_method(SNAME("Node3D"), SNAME("set_position"))) {
+		code = GDScriptFunction::OPCODE_CALL_SET_POSITION_VALIDATED;
+	}
+#endif
 	append_opcode_and_argcount(code, 2 + p_arguments.size());
 
 	for (int i = 0; i < p_arguments.size(); i++) {
