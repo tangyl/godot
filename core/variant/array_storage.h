@@ -37,6 +37,9 @@ class Variant;
 
 // Internal value-based access. C++ reference APIs keep their normal lifetime.
 namespace ArrayStorage {
+enum class Loop { COPY, SUM, ADD_SCALED };
+bool try_loop(Variant &r_dst, const Variant &p_src, const Variant &p_scale, int64_t p_count, Loop p_op, int p_element);
+
 void get_indexed(const Array &p_array, int64_t p_index, Variant *r_value, bool *r_oob);
 void set_indexed(Array &p_array, int64_t p_index, const Variant *p_value, bool *r_oob);
 Variant read(const Array &p_array, int p_index);

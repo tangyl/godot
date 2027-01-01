@@ -40,6 +40,7 @@
 #include "core/config/project_settings.h"
 #include "core/io/resource_loader.h"
 #include "core/object/class_db.h"
+#include "core/variant/array_storage.h"
 
 bool GDScriptCompiler::_is_class_member_property(CodeGen &codegen, const StringName &p_name) {
 	if (codegen.function_node && codegen.function_node->is_static) {
@@ -554,6 +555,152 @@ struct GDScriptCompiler::UnboxedArithmeticBuilder {
 		codegen.generator->write_unboxed_loop(p_count, bindings, body);
 	}
 };
+
+// Recognize a whole side-effect-free loop. The regular loop is still emitted:
+// the runtime checks representation, writability and both lengths before entry.
+int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::ForNode *p_for, bool p_range) {
+#if defined(DEBUG_ENABLED) || defined(TOOLS_ENABLED)
+	return -1;
+#else
+	using Node = GDScriptParser::Node;
+	using Expr = GDScriptParser::ExpressionNode;
+	using Id = GDScriptParser::IdentifierNode;
+	using Binary = GDScriptParser::BinaryOpNode;
+	using Assignment = GDScriptParser::AssignmentNode;
+	using Address = GDScriptCodeGenerator::Address;
+	using Loop = ArrayStorage::Loop;
+	GDScriptLanguage *language = GDScriptLanguage::get_singleton();
+	if (language->should_track_call_stack() || language->should_track_locals() || p_for->use_conversion_assign ||
+			p_for->loop->statements.size() != 1 || p_for->loop->statements[0]->type != Node::ASSIGNMENT) {
+		return -1;
+	}
+	const auto *assign = static_cast<const Assignment *>(p_for->loop->statements[0]);
+	if (assign->use_conversion_assign || (assign->operation != Assignment::OP_NONE && assign->operation != Assignment::OP_ADDITION)) {
+		return -1;
+	}
+	const Expr *bound = p_range ? static_cast<const GDScriptParser::CallNode *>(p_for->list)->arguments[0] : p_for->list;
+	const GDScriptDataType count_type = _gdtype_from_datatype(bound->type_constraint, codegen.script);
+	if (count_type.kind != GDScriptDataType::BUILTIN || count_type.builtin_type != Variant::INT) {
+		return -1;
+	}
+
+	auto resolve = [&](const Expr *p_expr) -> Address {
+		if (p_expr->type != Node::IDENTIFIER || p_expr->is_constant) {
+			return Address();
+		}
+		const auto *id = static_cast<const Id *>(p_expr);
+		const Address *local = nullptr;
+		if (id->source == Id::LOCAL_VARIABLE) {
+			local = codegen.locals.getptr(id->name);
+		} else if (id->source == Id::FUNCTION_PARAMETER) {
+			local = codegen.parameters.getptr(id->name);
+		} else if (id->source == Id::MEMBER_VARIABLE && (!codegen.function_node || !codegen.function_node->is_static)) {
+			const GDScript::MemberInfo *info = codegen.script->member_indices.getptr(id->name);
+			if (info && info->getter == StringName() && info->setter == StringName()) {
+				return Address(Address::MEMBER, info->index, info->data_type);
+			}
+		}
+		return local ? *local : Address();
+	};
+	auto indexed = [&](const Expr *p_expr) -> Address {
+		if (p_expr->type != Node::SUBSCRIPT) {
+			return Address();
+		}
+		const auto *sub = static_cast<const GDScriptParser::SubscriptNode *>(p_expr);
+		if (sub->is_attribute || sub->index->type != Node::IDENTIFIER) {
+			return Address();
+		}
+		const auto *id = static_cast<const Id *>(sub->index);
+		return id->source == Id::LOCAL_ITERATOR && id->name == p_for->variable->name ? resolve(sub->base) : Address();
+	};
+	auto element = [](const Address &p_addr) -> Variant::Type {
+		if (p_addr.type.kind != GDScriptDataType::BUILTIN) {
+			return Variant::NIL;
+		}
+		switch (p_addr.type.builtin_type) {
+			case Variant::ARRAY: {
+				if (p_addr.type.has_container_element_type(0)) {
+					const GDScriptDataType type = p_addr.type.get_container_element_type(0);
+					if (type.kind == GDScriptDataType::BUILTIN &&
+							(type.builtin_type == Variant::INT || type.builtin_type == Variant::FLOAT ||
+									type.builtin_type == Variant::VECTOR2 || type.builtin_type == Variant::VECTOR3)) {
+						return type.builtin_type;
+					}
+				}
+				return Variant::NIL;
+			}
+			case Variant::PACKED_INT64_ARRAY:
+				return Variant::INT;
+			case Variant::PACKED_FLOAT64_ARRAY:
+				return Variant::FLOAT;
+			case Variant::PACKED_VECTOR2_ARRAY:
+				return Variant::VECTOR2;
+			case Variant::PACKED_VECTOR3_ARRAY:
+				return Variant::VECTOR3;
+			default:
+				return Variant::NIL;
+		}
+	};
+
+	const Expr *rhs = assign->assigned_value;
+	Address dst = indexed(assign->assignee);
+	Address src;
+	Address scale;
+	Loop op;
+	if (dst.mode == Address::NIL) {
+		// A local or parameter reduction cannot call a property setter.
+		dst = resolve(assign->assignee);
+		src = indexed(rhs);
+		if (assign->operation != Assignment::OP_ADDITION || (dst.mode != Address::LOCAL_VARIABLE && dst.mode != Address::FUNCTION_PARAMETER) ||
+				dst.type.kind != GDScriptDataType::BUILTIN || dst.type.builtin_type != element(src)) {
+			return -1;
+		}
+		op = Loop::SUM;
+	} else {
+		if (assign->operation == Assignment::OP_NONE && rhs->type == Node::SUBSCRIPT) {
+			src = indexed(rhs);
+			op = Loop::COPY;
+		} else {
+			if (assign->operation == Assignment::OP_NONE) {
+				if (rhs->type != Node::BINARY_OPERATOR) {
+					return -1;
+				}
+				const auto *add = static_cast<const Binary *>(rhs);
+				const Address left = indexed(add->left_operand);
+				if (add->operation != Binary::OP_ADDITION || left.mode != dst.mode || left.address != dst.address) {
+					return -1;
+				}
+				rhs = add->right_operand;
+			}
+			if (rhs->type != Node::BINARY_OPERATOR || element(dst) == Variant::INT) {
+				return -1;
+			}
+			const auto *mul = static_cast<const Binary *>(rhs);
+			if (mul->operation != Binary::OP_MULTIPLICATION) {
+				return -1;
+			}
+			src = indexed(mul->left_operand);
+			const Expr *factor = mul->right_operand;
+			if (factor->is_constant && factor->reduced_value.get_type() == Variant::FLOAT) {
+				scale = codegen.add_constant(factor->reduced_value);
+			} else {
+				scale = resolve(factor);
+			}
+			if (scale.type.kind != GDScriptDataType::BUILTIN || scale.type.builtin_type != Variant::FLOAT) {
+				return -1;
+			}
+			op = Loop::ADD_SCALED;
+		}
+		if (element(dst) != element(src) || dst.type.builtin_type != src.type.builtin_type) {
+			return -1;
+		}
+	}
+	if (element(src) == Variant::NIL) {
+		return -1;
+	}
+	return codegen.generator->write_array_loop(p_range, dst, src, scale, int(op), int(element(src)));
+#endif
+}
 
 bool GDScriptCompiler::_try_unboxed_loop(CodeGen &codegen, Error &r_error, const GDScriptParser::ForNode *p_for) {
 #ifdef DEBUG_ENABLED
@@ -2460,6 +2607,7 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 					}
 				}
 
+				int array_exit = -1;
 				gen->start_for(iterator.type, _gdtype_from_datatype(for_n->list->type_constraint, codegen.script), range_call != nullptr);
 
 				if (range_call != nullptr) {
@@ -2476,6 +2624,7 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 					switch (args.size()) {
 						case 1:
 							gen->write_for_range_assignment(codegen.add_constant(0), args[0], codegen.add_constant(1));
+							array_exit = _try_array_loop(codegen, for_n, true);
 							break;
 						case 2:
 							gen->write_for_range_assignment(args[0], args[1], codegen.add_constant(1));
@@ -2500,6 +2649,7 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 					}
 
 					gen->write_for_list_assignment(list);
+					array_exit = _try_array_loop(codegen, for_n, false);
 
 					if (list.mode == GDScriptCodeGenerator::Address::TEMPORARY) {
 						codegen.generator->pop_temporary();
@@ -2519,6 +2669,9 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 				}
 
 				gen->write_endfor(range_call != nullptr);
+				if (array_exit >= 0) {
+					gen->end_array_loop(array_exit);
+				}
 
 				_clear_block_locals(codegen, loop_locals); // Outside loop, after block - for `break` and normal exit.
 

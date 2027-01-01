@@ -801,6 +801,19 @@ void GDScriptByteCodeGenerator::write_end_ternary() {
 	ternary_result.pop_back();
 }
 
+int GDScriptByteCodeGenerator::write_array_loop(bool p_range, const Address &p_dst, const Address &p_src, const Address &p_scale, int p_op, int p_element) {
+	append_opcode(GDScriptFunction::OPCODE_ARRAY_LOOP);
+	append(p_range ? for_range_to_variables.back()->get() : for_container_variables.back()->get());
+	append(p_dst);
+	append(p_src);
+	append(p_scale);
+	append(p_op);
+	append(p_element);
+	const int exit_jump = opcodes.size();
+	append(0);
+	return exit_jump;
+}
+
 void GDScriptByteCodeGenerator::write_unboxed_loop(const Address &p_count, const LocalVector<LoopBinding> &p_bindings, const LocalVector<int> &p_body) {
 	append_opcode(GDScriptFunction::OPCODE_UNBOXED_LOOP);
 	append(p_count);
