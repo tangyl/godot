@@ -47,7 +47,9 @@ struct Step {
 	Loop op;
 	int element;
 };
-bool try_program(const Step *p_steps, int p_size, int64_t p_count);
+// Check the full bound, then execute only [p_begin, p_end). A negative
+// end selects the full count. A failed check never changes a destination.
+bool try_program(const Step *p_steps, int p_size, int64_t p_count, int64_t p_begin = 0, int64_t p_end = -1);
 
 // Borrow only across a callback-free region that cannot mutate the source.
 const Vector3 *borrow_vector3_data(Variant &p_array, int64_t p_count);

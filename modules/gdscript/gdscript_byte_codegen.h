@@ -138,6 +138,8 @@ class GDScriptByteCodeGenerator : public GDScriptCodeGenerator {
 	// Lists since these can be nested.
 	List<int> if_jmp_addrs;
 	List<int> for_jmp_addrs;
+	// Consumed by the immediately following write_for().
+	int position_guard = -1;
 	List<Address> for_counter_variables;
 	List<Address> for_container_variables;
 	List<Address> for_range_from_variables;

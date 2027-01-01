@@ -829,6 +829,7 @@ int GDScriptByteCodeGenerator::write_position_loop(bool p_range, const Address &
 	if (!temporaries_pending_clear.is_empty()) {
 		return -1;
 	}
+	position_guard = opcodes.size();
 	append_opcode(GDScriptFunction::OPCODE_PUBLISH_POSITIONS);
 	append(p_range ? for_range_to_variables.back()->get() : for_container_variables.back()->get());
 	append(p_targets);
@@ -842,6 +843,9 @@ int GDScriptByteCodeGenerator::write_array_loop(bool p_range, const LocalVector<
 	// Do not jump over cleanup of temporaries from the loop bound.
 	if (!temporaries_pending_clear.is_empty()) {
 		return -1;
+	}
+	if (p_steps[p_steps.size() - 1].op == GDScriptFunction::ARRAY_PUBLISH_POSITION) {
+		position_guard = opcodes.size();
 	}
 	append_opcode(GDScriptFunction::OPCODE_ARRAY_LOOP);
 	append(p_range ? for_range_to_variables.back()->get() : for_container_variables.back()->get());
@@ -1898,22 +1902,28 @@ void GDScriptByteCodeGenerator::write_for(const Address &p_variable, bool p_use_
 	for_jmp_addrs.push_back(opcodes.size());
 	append(0); // End of loop address, will be patched.
 	append_opcode(GDScriptFunction::OPCODE_JUMP);
-	append(opcodes.size() + (p_is_range ? 7 : 6)); // Skip over 'continue' code.
+	// A guarded position loop always starts at zero and steps by one.
+	// Give only its back edge the guard's address. Ordinary loops keep
+	// their original bytecode and do no per-iteration retry checks.
+	const bool segmented = position_guard >= 0 && (iterate_opcode == GDScriptFunction::OPCODE_ITERATE_INT || iterate_opcode == GDScriptFunction::OPCODE_ITERATE_RANGE);
+	append(opcodes.size() + (p_is_range || segmented ? 7 : 6)); // Skip over 'continue' code.
 
 	// Next iteration.
 	int continue_addr = opcodes.size();
 	continue_addrs.push_back(continue_addr);
-	append_opcode(iterate_opcode);
+	append_opcode(segmented ? GDScriptFunction::OPCODE_ITERATE_POSITION : iterate_opcode);
 	append(counter);
-	if (p_is_range) {
-		append(range_to);
+	append(p_is_range ? range_to : container);
+	if (p_is_range && !segmented) {
 		append(range_step);
-	} else {
-		append(container);
 	}
 	append(p_use_conversion ? temp : p_variable);
 	for_jmp_addrs.push_back(opcodes.size());
 	append(0); // Jump destination, will be patched.
+	if (segmented) {
+		append(position_guard);
+	}
+	position_guard = -1;
 
 	if (p_use_conversion) {
 		write_assign_with_conversion(p_variable, temp);

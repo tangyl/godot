@@ -85,10 +85,10 @@ static _FORCE_INLINE_ bool can_publish_position(const Variant &p_target, const G
 	return true;
 }
 
-// Validate every node in the native prefix before writing. They must be
+// Validate every node in the native segment before writing. They must be
 // in the tree on the main thread, with no synchronous hooks that could
 // replace a later target, change the source, or reenter the script.
-static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_source, int64_t p_count, int &r_prefix, const ArrayStorage::Step *p_steps = nullptr, int p_size = 0) {
+static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_source, int64_t p_count, int p_start, int &r_rejected, const ArrayStorage::Step *p_steps = nullptr, int p_size = 0) {
 	if (p_count <= 0) {
 		return true;
 	}
@@ -122,7 +122,7 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 	Rejection &hint = rejections[(key >> 4) % 64];
 	const GDType *node_type = &Node3D::get_gdtype_static();
 	int limit = int(p_count);
-	if (hint.key == key && hint.index >= 0) {
+	if (!p_start && hint.key == key && hint.index >= 0) {
 		const int i = hint.index;
 		if (i < limit && (!ObjectDBBatch::validate_non_ref_objects(targets.ptr() + i, 1) || !can_publish_position(targets[i], node_type, grouped))) {
 			limit = i;
@@ -132,38 +132,31 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 		}
 	}
 
-	// A rejection only bounds the work. An earlier slot could have changed
-	// since the previous call, including during a callback in the suffix.
-	if (!limit || !ObjectDBBatch::validate_non_ref_objects(targets.ptr(), limit)) {
-		return false;
-	}
-	for (int i = 0; i < limit; i++) {
-		if (!can_publish_position(targets[i], node_type, grouped)) {
-			hint = { key, i };
-			limit = i;
-			break;
+	// Bound lookahead after a callback. Scanning the whole remaining
+	// array at each rejection would repeatedly check the same tail.
+	for (int first = p_start; first < limit;) {
+		const int end = first + MIN(256, limit - first);
+		if (!ObjectDBBatch::validate_non_ref_objects(targets.ptr() + first, end - first)) {
+			return false;
 		}
+		for (int i = first; i < end; i++) {
+			if (!can_publish_position(targets[i], node_type, grouped)) {
+				if (!p_start) {
+					hint = { key, i };
+				}
+				limit = i;
+				break;
+			}
+		}
+		first = end;
 	}
-	// Only the compiler's zero-based, unit-stride loops can resume. Never
-	// touch the rejected element or any later element before its VM turn.
-	if (!limit) {
+	if (limit == p_start) {
+		r_rejected = limit;
 		return false;
 	}
 	if (p_steps) {
-		// Preserve the original full-loop preflight. Short inputs or
-		// destinations must take the VM from index zero, including its
-		// temporary-slot history. Fused plans only contain Vector3 steps.
-		if (limit < p_count) {
-			for (int i = 0; i < p_size; i++) {
-				if (!ArrayStorage::borrow_vector3_data(*p_steps[i].src, p_count) ||
-						!ArrayStorage::borrow_vector3_data(*p_steps[i].dst, p_count)) {
-					return false;
-				}
-			}
-		}
-		// All prefix targets are safe before the first arithmetic write.
-		// try_program also checks every operand before committing any step.
-		if (!ArrayStorage::try_program(p_steps, p_size, limit)) {
+		// Full preflight, but only compute the yet-unprocessed safe span.
+		if (!ArrayStorage::try_program(p_steps, p_size, p_count, p_start, limit)) {
 			return false;
 		}
 		// A writable buffer may have detached. The program never changes
@@ -173,21 +166,42 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 	}
 	// Preserve ordering and duplicates, propagation to children, the
 	// deferred transform notification list and interpolation bookkeeping.
-	for (int i = 0; i < limit; i++) {
+	for (int i = p_start; i < limit; i++) {
 		VariantInternalAccessor<Node3D *>::get(&targets[i])->set_position(positions[i]);
 	}
 	if (limit < p_count) {
-		r_prefix = limit;
+		r_rejected = limit;
 		return false; // Continue at the first unprocessed element.
 	}
 	return true;
 }
 
-// The original loop header directly follows the guarded instruction.
-// Initialize its two stack slots exactly as ITERATE_BEGIN_INT/RANGE would,
-// then dispatch its ordinary jump to the body. Subsequent iterations and
-// any callbacks use the original bytecode. No state survives this call.
-static _NO_INLINE_ int begin_position_suffix(Variant *p_stack, const int *p_begin, int p_prefix) {
+// No array, Object pointer, resolved method or eligibility result lives
+// across a callback. The back edge carries only an index and a budget in
+// this call frame. Reentrant calls have their own independent state.
+struct PositionSegments {
+	int start = 0;
+	int retries = 0;
+
+	_NO_INLINE_ int fallback(Variant *p_stack, const int *p_begin, int p_rejected);
+};
+
+int PositionSegments::fallback(Variant *p_stack, const int *p_begin, int p_rejected) {
+	if (p_rejected < 0) {
+		// A structural miss (bounds, representation, live references etc.)
+		// runs the rest of the original loop with no further attempts.
+		retries = 0;
+	} else if (!start) {
+		// Bound the cost of dense callbacks, including adjacent failures.
+		retries = 8;
+	}
+	const int next = p_rejected < 0 ? start : p_rejected;
+	start = 0;
+	if (!next) {
+		return 0; // Execute the original loop header.
+	}
+	// Run the original loop body at next. The hidden bound was copied by
+	// the compiler and must not be reevaluated after script mutations.
 	const bool range = p_begin[0] == GDScriptFunction::OPCODE_ITERATE_BEGIN_RANGE;
 	const int iterator = range ? 5 : 3;
 	DEV_ASSERT(range || p_begin[0] == GDScriptFunction::OPCODE_ITERATE_BEGIN_INT);
@@ -196,9 +210,9 @@ static _NO_INLINE_ int begin_position_suffix(Variant *p_stack, const int *p_begi
 	Variant *counter_slot = &p_stack[p_begin[1]];
 	Variant *iterator_slot = &p_stack[p_begin[iterator]];
 	VariantInternal::initialize(counter_slot, Variant::INT);
-	*VariantInternal::get_int(counter_slot) = p_prefix;
+	*VariantInternal::get_int(counter_slot) = next;
 	VariantInternal::initialize(iterator_slot, Variant::INT);
-	*VariantInternal::get_int(iterator_slot) = p_prefix;
+	*VariantInternal::get_int(iterator_slot) = next;
 	return range ? 7 : 5;
 }
 
@@ -418,6 +432,7 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_LEAF_RECURRENCE, \
 		&&OPCODE_PUBLISH_POSITIONS, \
 		&&OPCODE_ARRAY_LOOP, \
+		&&OPCODE_ITERATE_POSITION, \
 		&&OPCODE_UNBOXED_LOOP, \
 		&&OPCODE_ADD_SCALED_VECTOR3, \
 		&&OPCODE_GET_PACKED_VECTOR3, \
@@ -1050,7 +1065,7 @@ _FORCE_INLINE_ bool GDScriptFunction::_may_skip_loop_temporaries(const Variant *
 
 // Keep array plan scratch space and method resolution off ordinary VM frames.
 // The compiler emits this instruction only for non-debug builds.
-_NO_INLINE_ bool GDScriptFunction::_try_array_program(GDScriptInstance *p_instance, Variant **p_bases, const int *p_code, int p_depth, int &r_prefix) const {
+_NO_INLINE_ bool GDScriptFunction::_try_array_program(GDScriptInstance *p_instance, Variant **p_bases, const int *p_code, int p_depth, int p_start, int &r_rejected) const {
 	auto operand = [p_bases](int p_address) -> Variant * {
 		return &p_bases[(p_address & ADDR_TYPE_MASK) >> ADDR_BITS][p_address & ADDR_MASK];
 	};
@@ -1088,7 +1103,7 @@ _NO_INLINE_ bool GDScriptFunction::_try_array_program(GDScriptInstance *p_instan
 	const int64_t iterations = *VariantInternal::get_int(count);
 	if (publish) {
 #if defined(GDSCRIPT_DIRECT_LEAF) && !defined(_3D_DISABLED)
-		return publish_node_positions(*operand(p_code[last]), *operand(p_code[last + 1]), iterations, r_prefix, steps, size);
+		return publish_node_positions(*operand(p_code[last]), *operand(p_code[last + 1]), iterations, p_start, r_rejected, steps, size);
 #else
 		return false;
 #endif
@@ -1141,6 +1156,9 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 	Variant *stack = nullptr;
 	Variant **instruction_args = nullptr;
 	int defarg = 0;
+#if defined(GDSCRIPT_DIRECT_LEAF) && !defined(_3D_DISABLED)
+	PositionSegments segments;
+#endif
 
 	uint32_t alloca_size = 0;
 	GDScript *script;
@@ -1556,16 +1574,15 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				GET_VARIANT_PTR(count, 0);
 				GET_VARIANT_PTR(targets, 1);
 				GET_VARIANT_PTR(source, 2);
-				int prefix = 0;
+				int rejected = -1;
 				if (can_skip_loop_header(stack, _code_ptr + ip + 5) && _may_skip_loop_temporaries(stack, source) &&
 						count->get_type() == Variant::INT &&
-						publish_node_positions(*targets, *source, *VariantInternal::get_int(count), prefix)) {
+						publish_node_positions(*targets, *source, *VariantInternal::get_int(count), segments.start, rejected)) {
+					segments.start = 0;
 					ip = _code_ptr[ip + 4];
 				} else {
 					ip += 5;
-					if (prefix) {
-						ip += begin_position_suffix(stack, _code_ptr + ip, prefix);
-					}
+					ip += segments.fallback(stack, _code_ptr + ip, rejected);
 				}
 #else
 				ip += 5;
@@ -1579,16 +1596,42 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				const int words = 4 + 6 * size;
 				CHECK_SPACE(words);
 				GD_ERR_BREAK(size < 1 || size > ArrayStorage::MAX_STEPS);
-				int prefix = 0;
-				if (_try_array_program(p_instance, variant_addresses, _code_ptr + ip, call_depth, prefix)) {
+				int rejected = -1;
+#if defined(GDSCRIPT_DIRECT_LEAF) && !defined(_3D_DISABLED)
+				const int start = segments.start;
+				segments.start = 0;
+#else
+				const int start = 0;
+#endif
+				if (_try_array_program(p_instance, variant_addresses, _code_ptr + ip, call_depth, start, rejected)) {
 					ip = _code_ptr[ip + 3];
 				} else {
 					ip += words;
 #if defined(GDSCRIPT_DIRECT_LEAF) && !defined(_3D_DISABLED)
-					if (prefix) {
-						ip += begin_position_suffix(stack, _code_ptr + ip, prefix);
-					}
+					segments.start = start;
+					ip += segments.fallback(stack, _code_ptr + ip, rejected);
 #endif
+				}
+			}
+			DISPATCH_OPCODE;
+
+			OPCODE(OPCODE_ITERATE_POSITION) {
+				CHECK_SPACE(6);
+				GET_VARIANT_PTR(counter, 0);
+				GET_VARIANT_PTR(bound, 1);
+				const int64_t next = ++(*VariantInternal::get_int(counter));
+				if (next >= *VariantInternal::get_int(bound)) {
+					ip = _code_ptr[ip + 4];
+#if defined(GDSCRIPT_DIRECT_LEAF) && !defined(_3D_DISABLED)
+				} else if (segments.retries > 0) {
+					segments.retries--;
+					segments.start = int(next);
+					ip = _code_ptr[ip + 5]; // Re-read and validate every operand.
+#endif
+				} else {
+					GET_VARIANT_PTR(iterator, 2);
+					*VariantInternal::get_int(iterator) = next;
+					ip += 6;
 				}
 			}
 			DISPATCH_OPCODE;
