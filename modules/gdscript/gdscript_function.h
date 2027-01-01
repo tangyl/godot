@@ -388,6 +388,7 @@ private:
 	};
 	InlineLeaf inline_leaf = InlineLeaf::NONE;
 	bool _try_inline_leaf(Variant **p_args, Variant &r_result) const;
+	bool _try_array_program(GDScriptInstance *p_instance, Variant **p_bases, const int *p_code, int p_depth) const;
 	Vector<GDScriptDataType> argument_types;
 	// NOTE: This is the expected return type, but coroutines can actually return a `GDScriptFunctionState` object.
 	// In VM it is currently only used to return a default value on error (as a fallback).

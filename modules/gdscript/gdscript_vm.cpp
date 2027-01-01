@@ -800,6 +800,61 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 	}
 }
 
+// Keep array plan scratch space and method resolution off ordinary VM frames.
+// The compiler emits this instruction only for non-debug builds.
+_NO_INLINE_ bool GDScriptFunction::_try_array_program(GDScriptInstance *p_instance, Variant **p_bases, const int *p_code, int p_depth) const {
+	auto operand = [p_bases](int p_address) -> Variant * {
+		return &p_bases[(p_address & ADDR_TYPE_MASK) >> ADDR_BITS][p_address & ADDR_MASK];
+	};
+	const Variant *count = operand(p_code[1]);
+	const int size = p_code[2];
+	ArrayStorage::Step steps[ArrayStorage::MAX_STEPS];
+	for (int i = 0; i < size; i++) {
+		const int offset = 4 + 6 * i;
+		Variant *dst = operand(p_code[offset]);
+		Variant *src = operand(p_code[offset + 1]);
+		Variant *scale = operand(p_code[offset + 2]);
+		using Loop = ArrayStorage::Loop;
+		steps[i] = { dst, src, scale, Loop(p_code[offset + 3]), p_code[offset + 4] };
+		const int method = p_code[offset + 5];
+		if (method < 0) {
+			continue;
+		}
+#ifdef GDSCRIPT_DIRECT_LEAF
+		// Apply the same live receiver guards as CALL_SELF_LEAF. The
+		// operation is derived from the compiled leaf, never its name.
+		if (!p_instance || p_depth >= MAX_CALL_DEPTH || p_bases[ADDR_TYPE_STACK][ADDR_STACK_SELF].get_type() != Variant::OBJECT) {
+			return false;
+		}
+		Object *owner = *VariantInternal::get_object(&p_bases[ADDR_TYPE_STACK][ADDR_STACK_SELF]);
+		if (!can_call_leaf_directly(owner) || owner->get_script_instance() != p_instance ||
+				p_instance->script.ptr() != _script || !_script->valid) {
+			return false;
+		}
+		GDScriptFunction *const *entry = _script->member_functions.getptr(_global_names_ptr[method]);
+		const bool scaled = steps[i].op == Loop::ADD_SCALED;
+		const int element = steps[i].element;
+		if (!entry || (*entry)->unboxed_leaf.is_empty() || (*entry)->_argument_count != (scaled ? 3 : 2) ||
+				int((*entry)->return_type.builtin_type) != element) {
+			return false;
+		}
+		const int *types = (*entry)->unboxed_leaf.ptr() + 2;
+		if (types[0] != element || types[1] != element || (scaled && types[2] != Variant::FLOAT)) {
+			return false;
+		}
+		const InlineLeaf shape = (*entry)->inline_leaf;
+		if (shape == (scaled ? InlineLeaf::SUBTRACT_PRODUCT : InlineLeaf::SUBTRACT)) {
+			steps[i].op = scaled ? Loop::SUBTRACT_SCALED : Loop::SUBTRACT;
+		} else if (shape != (scaled ? InlineLeaf::ADD_PRODUCT : InlineLeaf::ADD)) {
+			return false;
+		}
+#else
+		return false;
+#endif
+	}
+	return count->get_type() == Variant::INT && ArrayStorage::try_program(steps, size, *VariantInternal::get_int(count));
+}
+
 // Initialize a new stack slot without dispatching through Variant::reference.
 // Only used for exact, trivially copyable, inline builtin arguments.
 template <typename T>
@@ -1261,59 +1316,11 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 			OPCODE(OPCODE_ARRAY_LOOP) {
 				CHECK_SPACE(4);
-				GET_VARIANT_PTR(count, 0);
 				const int size = _code_ptr[ip + 2];
 				const int words = 4 + 6 * size;
 				CHECK_SPACE(words);
 				GD_ERR_BREAK(size < 1 || size > ArrayStorage::MAX_STEPS);
-				ArrayStorage::Step steps[ArrayStorage::MAX_STEPS];
-				bool resolved = true;
-				for (int i = 0; i < size; i++) {
-					const int offset = 4 + 6 * i;
-					GET_VARIANT_PTR(dst, offset - 1);
-					GET_VARIANT_PTR(src, offset);
-					GET_VARIANT_PTR(scale, offset + 1);
-					using Loop = ArrayStorage::Loop;
-					steps[i] = { dst, src, scale, Loop(_code_ptr[ip + offset + 3]), _code_ptr[ip + offset + 4] };
-					const int method = _code_ptr[ip + offset + 5];
-					if (method < 0) {
-						continue;
-					}
-					resolved = false;
-#ifdef GDSCRIPT_DIRECT_LEAF
-					// Apply the same live receiver guards as CALL_SELF_LEAF. The
-					// operation is derived from the compiled leaf, never its name.
-					if (!p_instance || call_depth >= MAX_CALL_DEPTH || stack[ADDR_STACK_SELF].get_type() != Variant::OBJECT) {
-						break;
-					}
-					Object *owner = *VariantInternal::get_object(&stack[ADDR_STACK_SELF]);
-					if (!can_call_leaf_directly(owner) || owner->get_script_instance() != p_instance ||
-							p_instance->script.ptr() != _script || !_script->valid) {
-						break;
-					}
-					GDScriptFunction *const *entry = _script->member_functions.getptr(_global_names_ptr[method]);
-					const bool scaled = steps[i].op == Loop::ADD_SCALED;
-					const int element = steps[i].element;
-					if (!entry || (*entry)->unboxed_leaf.is_empty() || (*entry)->_argument_count != (scaled ? 3 : 2) ||
-							int((*entry)->return_type.builtin_type) != element) {
-						break;
-					}
-					const int *types = (*entry)->unboxed_leaf.ptr() + 2;
-					if (types[0] != element || types[1] != element || (scaled && types[2] != Variant::FLOAT)) {
-						break;
-					}
-					const InlineLeaf shape = (*entry)->inline_leaf;
-					if (shape == (scaled ? InlineLeaf::SUBTRACT_PRODUCT : InlineLeaf::SUBTRACT)) {
-						steps[i].op = scaled ? Loop::SUBTRACT_SCALED : Loop::SUBTRACT;
-					} else if (shape != (scaled ? InlineLeaf::ADD_PRODUCT : InlineLeaf::ADD)) {
-						break;
-					}
-					resolved = true;
-#else
-					break;
-#endif
-				}
-				if (resolved && count->get_type() == Variant::INT && ArrayStorage::try_program(steps, size, *VariantInternal::get_int(count))) {
+				if (_try_array_program(p_instance, variant_addresses, _code_ptr + ip, call_depth)) {
 					ip = _code_ptr[ip + 3];
 				} else {
 					ip += words;
