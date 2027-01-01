@@ -498,6 +498,16 @@ void (*type_init_function_table[])(Variant *) = {
 #define METHOD_CALL_ON_NULL_VALUE_ERROR(method_pointer) "Cannot call method '" + (method_pointer)->get_name() + "' on a null value."
 #define METHOD_CALL_ON_FREED_INSTANCE_ERROR(method_pointer) "Cannot call method '" + (method_pointer)->get_name() + "' on a previously freed instance."
 
+// Initialize a new stack slot without dispatching through Variant::reference.
+// Only used for exact, trivially copyable, inline builtin arguments.
+template <typename T>
+static _FORCE_INLINE_ void initialize_value_argument(Variant *p_dst, const Variant *p_src) {
+	static_assert(std::is_trivially_copyable_v<T> && VariantInternalAccessor<T>::is_local);
+	memnew_placement(p_dst, Variant);
+	VariantInitializer<T>::init(p_dst);
+	VariantInternalAccessor<T>::set(p_dst, VariantInternalAccessor<T>::get(p_src));
+}
+
 Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_args, int p_argcount, Callable::CallError &r_err, CallState *p_state) {
 	GodotProfileZoneScript(this, source, name, name, _initial_line);
 
@@ -589,6 +599,26 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 			if (!argument_types[i].has_type()) {
 				memnew_placement(&stack[i + FIXED_ADDRESSES_MAX], Variant(*p_args[i]));
 				continue;
+			}
+			const GDScriptDataType &expected = argument_types[i];
+			if (expected.kind == GDScriptDataType::BUILTIN && expected.builtin_type == p_args[i]->get_type()) {
+				Variant *slot = &stack[i + FIXED_ADDRESSES_MAX];
+				switch (expected.builtin_type) {
+					case Variant::INT:
+						initialize_value_argument<int64_t>(slot, p_args[i]);
+						continue;
+					case Variant::FLOAT:
+						initialize_value_argument<double>(slot, p_args[i]);
+						continue;
+					case Variant::VECTOR2:
+						initialize_value_argument<Vector2>(slot, p_args[i]);
+						continue;
+					case Variant::VECTOR3:
+						initialize_value_argument<Vector3>(slot, p_args[i]);
+						continue;
+					default:
+						break; // Containers may still require element type checks.
+				}
 			}
 			// If types already match, don't call Variant::construct(). Constructors of some types
 			// (e.g. packed arrays) do copies, whereas they pass by reference when inside a Variant.
