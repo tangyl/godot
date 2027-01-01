@@ -88,13 +88,21 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 	if (!ObjectDBBatch::validate_non_ref_objects(targets.ptr(), int(p_count))) {
 		return false;
 	}
+	// For in-tree nodes outside thread groups, access depends solely on
+	// the caller. Group ownership still has to be checked per target.
+	const bool grouped = Node::is_group_processing();
+	if (!grouped && !is_current_thread_safe_for_nodes()) {
+		return false;
+	}
+	const GDType *node_type = &Node3D::get_gdtype_static();
 	for (int64_t i = 0; i < p_count; i++) {
 		Object *object = VariantInternalAccessor<Object *>::get(&targets[i]);
-		if (object->get_script_instance()) {
+		if (&object->get_gdtype() != node_type || object->get_script_instance()) {
 			return false;
 		}
-		Node3D *node = get_exact_node_3d(object);
-		if (!node || !node->is_accessible_from_caller_thread() || !node->is_inside_tree() || node->is_local_transform_notification_enabled()) {
+		Node3D *node = static_cast<Node3D *>(object);
+		if (node->has_extension_instance() || (grouped && !node->is_accessible_from_caller_thread()) ||
+				!node->is_inside_tree() || node->is_local_transform_notification_enabled()) {
 			return false;
 		}
 	}
