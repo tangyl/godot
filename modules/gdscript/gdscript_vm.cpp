@@ -137,6 +137,17 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 		return false;
 	}
 	if (p_steps) {
+		// Preserve the original full-loop preflight. Short inputs or
+		// destinations must take the VM from index zero, including its
+		// temporary-slot history. Fused plans only contain Vector3 steps.
+		if (limit < p_count) {
+			for (int i = 0; i < p_size; i++) {
+				if (!ArrayStorage::borrow_vector3_data(*p_steps[i].src, p_count) ||
+						!ArrayStorage::borrow_vector3_data(*p_steps[i].dst, p_count)) {
+					return false;
+				}
+			}
+		}
 		// All prefix targets are safe before the first arithmetic write.
 		// try_program also checks every operand before committing any step.
 		if (!ArrayStorage::try_program(p_steps, p_size, limit)) {
