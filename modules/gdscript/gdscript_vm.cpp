@@ -952,12 +952,20 @@ _NO_INLINE_ bool GDScriptFunction::_try_leaf_recurrence(GDScriptInstance *p_inst
 // a retained reference there could run user code before the first node write.
 // Inspect the live frame so that branches and loop back edges are covered.
 // Keep the original bytecode in charge of exactly when to release references.
-_FORCE_INLINE_ bool GDScriptFunction::_may_skip_loop_temporaries(const Variant *p_stack) const {
+_FORCE_INLINE_ bool GDScriptFunction::_may_skip_loop_temporaries(const Variant *p_stack, const Variant *p_source) const {
 	if (_first_untracked_temporary) {
 		for (int i = _first_untracked_temporary; i < _stack_size; i++) {
 			switch (p_stack[i].get_type()) {
-				case Variant::OBJECT:
 				case Variant::ARRAY:
+					// A ternary selecting the position array can leave a second
+					// reference here. The source local or member keeps that exact
+					// array alive, and publication still requires native Vector3 data.
+					if (p_source && p_source->get_type() == Variant::ARRAY &&
+							VariantInternal::get_array(p_source)->is_same_instance(*VariantInternal::get_array(&p_stack[i]))) {
+						break;
+					}
+					return false;
+				case Variant::OBJECT:
 				case Variant::DICTIONARY:
 				case Variant::CALLABLE:
 					return false;
@@ -1460,7 +1468,7 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				GET_VARIANT_PTR(count, 0);
 				GET_VARIANT_PTR(targets, 1);
 				GET_VARIANT_PTR(source, 2);
-				if (_may_skip_loop_temporaries(stack) && count->get_type() == Variant::INT && publish_node_positions(*targets, *source, *VariantInternal::get_int(count))) {
+				if (_may_skip_loop_temporaries(stack, source) && count->get_type() == Variant::INT && publish_node_positions(*targets, *source, *VariantInternal::get_int(count))) {
 					ip = _code_ptr[ip + 4];
 				} else
 #endif

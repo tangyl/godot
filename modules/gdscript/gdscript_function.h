@@ -391,7 +391,7 @@ private:
 	bool _try_inline_leaf(Variant **p_args, Variant &r_result) const;
 	InlineLeaf _resolve_loop_leaf(GDScriptInstance *p_instance, Variant **p_bases, int p_depth, int p_method, int p_element, bool p_scaled) const;
 	bool _try_leaf_recurrence(GDScriptInstance *p_instance, Variant **p_bases, const int *p_code, int p_depth) const;
-	bool _may_skip_loop_temporaries(const Variant *p_stack) const;
+	bool _may_skip_loop_temporaries(const Variant *p_stack, const Variant *p_source = nullptr) const;
 	bool _try_array_program(GDScriptInstance *p_instance, Variant **p_bases, const int *p_code, int p_depth) const;
 	Vector<GDScriptDataType> argument_types;
 	GDScriptDataType return_type;
