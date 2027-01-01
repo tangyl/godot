@@ -63,13 +63,25 @@ static _FORCE_INLINE_ Node3D *get_exact_node_3d(Object *p_object) {
 }
 
 static _FORCE_INLINE_ bool can_publish_position(const Variant &p_target, const GDType *p_node_type, bool p_grouped) {
+	// A process group's access rights depend on the current caller, so
+	// never share a cached decision with or between group executions.
+	const uint64_t id = VariantInternal::get_object_id(&p_target);
+	if (!p_grouped && ObjectDBBatch::PositionEligibility::contains(id)) {
+		return true;
+	}
 	Object *object = VariantInternalAccessor<Object *>::get(&p_target);
 	if (&object->get_gdtype() != p_node_type) {
 		return false;
 	}
 	Node3D *node = static_cast<Node3D *>(object);
-	return (!p_grouped || node->is_accessible_from_caller_thread()) && !node->get_script_instance() &&
-			!node->has_extension_instance() && node->is_inside_tree() && !node->is_local_transform_notification_enabled();
+	if ((p_grouped && !node->is_accessible_from_caller_thread()) || node->get_script_instance() ||
+			node->has_extension_instance() || !node->is_inside_tree() || node->is_local_transform_notification_enabled()) {
+		return false;
+	}
+	if (!p_grouped) {
+		ObjectDBBatch::PositionEligibility::remember(id);
+	}
+	return true;
 }
 
 // Validate every node in the native prefix before writing. They must be
@@ -97,8 +109,8 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 		return false;
 	}
 
-	// Main thread only. Remember where a batch was rejected, never a
-	// live object or a successful check. Hash collisions and recycled array
+	// The array hint only remembers where a batch was rejected.
+	// Hash collisions and recycled array
 	// addresses can only change which current element gets checked first.
 	struct Rejection {
 		uintptr_t key = 0;
