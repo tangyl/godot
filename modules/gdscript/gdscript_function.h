@@ -375,6 +375,16 @@ private:
 	StringName name;
 	StringName source;
 	bool _static = false;
+	enum class InlineLeaf : uint8_t {
+		NONE,
+		ADD,
+		SUBTRACT,
+		MULTIPLY,
+		ADD_PRODUCT,
+		SUBTRACT_PRODUCT,
+	};
+	InlineLeaf inline_leaf = InlineLeaf::NONE;
+	bool _try_inline_leaf(Variant **p_args, Variant &r_result) const;
 	Vector<GDScriptDataType> argument_types;
 	GDScriptDataType return_type;
 	MethodInfo method_info;

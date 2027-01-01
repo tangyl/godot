@@ -570,6 +570,57 @@ static _FORCE_INLINE_ bool can_call_leaf_directly(Object *p_owner) {
 }
 #endif
 
+#ifdef GDSCRIPT_DIRECT_LEAF
+// Inline the typed expression in the caller's opcode handler. No arithmetic
+// register file or second interpreter is needed. Read every operand before
+// touching the result, which may alias an argument.
+_FORCE_INLINE_ bool GDScriptFunction::_try_inline_leaf(Variant **p_args, Variant &r_result) const {
+	const int *types = unboxed_leaf.ptr() + 2;
+	const Variant *a = p_args[0];
+	const Variant *b = p_args[1];
+	const bool product = inline_leaf == InlineLeaf::ADD_PRODUCT || inline_leaf == InlineLeaf::SUBTRACT_PRODUCT;
+	if (unlikely(a->get_type() != types[0] || b->get_type() != types[1] || (product && p_args[2]->get_type() != types[2]))) {
+		return false;
+	}
+
+	const bool subtract = inline_leaf == InlineLeaf::SUBTRACT || inline_leaf == InlineLeaf::SUBTRACT_PRODUCT;
+	if (types[0] == Variant::INT) {
+		const uint64_t lhs = *VariantInternal::get_int(a);
+		uint64_t rhs = *VariantInternal::get_int(b);
+		if (product) {
+			rhs *= uint64_t(*VariantInternal::get_int(p_args[2]));
+		}
+		const uint64_t result = inline_leaf == InlineLeaf::MULTIPLY ? lhs * rhs : (subtract ? lhs - rhs : lhs + rhs);
+		VariantInternal::initialize(&r_result, Variant::INT);
+		*VariantInternal::get_int(&r_result) = int64_t(result);
+	} else if (types[0] == Variant::FLOAT) {
+		const double lhs = *VariantInternal::get_float(a);
+		double rhs = *VariantInternal::get_float(b);
+		if (product) {
+			rhs *= *VariantInternal::get_float(p_args[2]);
+		}
+		const double result = inline_leaf == InlineLeaf::MULTIPLY ? lhs * rhs : (subtract ? lhs - rhs : lhs + rhs);
+		VariantInternal::initialize(&r_result, Variant::FLOAT);
+		*VariantInternal::get_float(&r_result) = result;
+	} else {
+		const Vector3 lhs = *VariantInternal::get_vector3(a);
+		Vector3 result;
+		if (inline_leaf == InlineLeaf::MULTIPLY) {
+			result = lhs * *VariantInternal::get_float(b);
+		} else {
+			Vector3 rhs = *VariantInternal::get_vector3(b);
+			if (product) {
+				rhs *= *VariantInternal::get_float(p_args[2]);
+			}
+			result = subtract ? lhs - rhs : lhs + rhs;
+		}
+		VariantInternal::initialize(&r_result, Variant::VECTOR3);
+		*VariantInternal::get_vector3(&r_result) = result;
+	}
+	return true;
+}
+#endif
+
 // Scratch space is local to an arithmetic region. Native slots are loaded
 // at entry or defined by an earlier instruction, and never own references.
 struct GDScriptArithmeticRegisters {
@@ -2382,7 +2433,10 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 								GET_VARIANT_PTR(arg, i + 1);
 								instruction_args[i] = arg;
 							}
-							if ((*target)->_try_call_unboxed(nullptr, (const Variant **)instruction_args, *ret)) {
+							const bool completed = (*target)->inline_leaf != InlineLeaf::NONE
+									? (*target)->_try_inline_leaf(instruction_args, *ret)
+									: (*target)->_try_call_unboxed(nullptr, (const Variant **)instruction_args, *ret);
+							if (completed) {
 								ip += count + 4;
 								DISPATCH_OPCODE;
 							}
