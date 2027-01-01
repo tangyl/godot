@@ -149,7 +149,7 @@ public:
 
 class GDScriptFunction {
 public:
-	// Bytecode layout: opcode, count address, binding count, body words,
+	// Bytecode layout: opcode, count address, binding count, body words, invariant prefix words,
 	// [address, type, register, write-back]..., [op, destination, a, b]...
 	struct UnboxedLoop {
 		static constexpr int MAX_SLOTS = 16;

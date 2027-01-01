@@ -162,7 +162,9 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 				text += itos(bindings);
 				text += " ops=";
 				text += itos(body_words / UnboxedLoop::OP_WORDS);
-				incr += 4 + bindings * UnboxedLoop::BINDING_WORDS + body_words;
+				text += " invariant=";
+				text += itos(_code_ptr[ip + 4] / UnboxedLoop::OP_WORDS);
+				incr += 5 + bindings * UnboxedLoop::BINDING_WORDS + body_words;
 			} break;
 			case OPCODE_ADD_SCALED_VECTOR3: {
 				text += "vector3 operator ";
