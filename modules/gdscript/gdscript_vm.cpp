@@ -36,6 +36,7 @@
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
+#include "core/variant/array_storage.h"
 
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(GODOT_USE_TRACY) && !defined(GODOT_USE_PERFETTO) && !defined(GODOT_USE_INSTRUMENTS)
 #define GDSCRIPT_DIRECT_LEAF
@@ -3851,7 +3852,7 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 				if (!array->is_empty()) {
 					GET_VARIANT_PTR(iterator, 2);
-					*iterator = array->get(0);
+					*iterator = ArrayStorage::read(*array, 0);
 
 					// Skip regular iterate.
 					ip += 5;
@@ -4224,7 +4225,7 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 					ip = jumpto;
 				} else {
 					GET_VARIANT_PTR(iterator, 2);
-					*iterator = array->get(*idx);
+					*iterator = ArrayStorage::read(*array, *idx);
 
 					ip += 5; // Loop again.
 				}
