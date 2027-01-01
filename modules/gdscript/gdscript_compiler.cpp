@@ -279,7 +279,7 @@ struct GDScriptCompiler::UnboxedLoopBuilder {
 	}
 
 	int allocate(Variant::Type p_type) {
-		if (slots.size() >= Loop::MAX_SLOTS || (p_type != Variant::INT && p_type != Variant::FLOAT)) {
+		if (slots.size() >= Loop::MAX_SLOTS || (p_type != Variant::INT && p_type != Variant::FLOAT && p_type != Variant::VECTOR3)) {
 			return -1;
 		}
 		int reg = slots.size();
@@ -347,6 +347,12 @@ struct GDScriptCompiler::UnboxedLoopBuilder {
 			op = Loop::FSUB;
 		} else if (type == Variant::FLOAT && right == Variant::FLOAT && p_op == Variant::OP_MULTIPLY) {
 			op = Loop::FMUL;
+		} else if (type == Variant::VECTOR3 && right == Variant::VECTOR3 && p_op == Variant::OP_ADD) {
+			op = Loop::VADD;
+		} else if (type == Variant::VECTOR3 && right == Variant::VECTOR3 && p_op == Variant::OP_SUBTRACT) {
+			op = Loop::VSUB;
+		} else if (type == Variant::VECTOR3 && right == Variant::FLOAT && p_op == Variant::OP_MULTIPLY) {
+			op = Loop::VSCALE;
 		} else {
 			return -1;
 		}

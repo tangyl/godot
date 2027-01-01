@@ -164,6 +164,9 @@ public:
 			FADD,
 			FSUB,
 			FMUL,
+			VADD,
+			VSUB,
+			VSCALE,
 		};
 	};
 
