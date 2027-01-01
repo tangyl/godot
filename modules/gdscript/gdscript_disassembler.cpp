@@ -191,6 +191,13 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 				text += itos(_code_ptr[ip + 3]);
 				for (int j = 0; j < steps; j++) {
 					const int offset = 4 + j * 6;
+					if (_code_ptr[ip + offset + 3] == ARRAY_PUBLISH_POSITION) {
+						text += " publish targets=";
+						text += DADDR(offset);
+						text += " source=";
+						text += DADDR(offset + 1);
+						continue;
+					}
 					text += " op=";
 					text += itos(_code_ptr[ip + offset + 3]);
 					text += " dst=";

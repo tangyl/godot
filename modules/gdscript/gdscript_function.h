@@ -171,6 +171,11 @@ public:
 		};
 	};
 
+	// Optional final step of OPCODE_ARRAY_LOOP. Its first two operands are
+	// the node array and the last arithmetic destination. Never pass this
+	// marker to ArrayStorage, which only accepts arithmetic operations.
+	static constexpr int ARRAY_PUBLISH_POSITION = -1;
+
 	enum Opcode {
 		OPCODE_OPERATOR,
 		OPCODE_OPERATOR_VALIDATED,

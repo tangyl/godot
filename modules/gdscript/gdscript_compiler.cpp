@@ -670,8 +670,10 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 	// Both forms call the native setter on the exact, unscripted Node3D
 	// targets accepted by the VM. On a miss the original method call or
 	// property assignment must execute with its own dispatch semantics.
-	if (p_for->loop->statements.size() == 1) {
-		const Node *statement = p_for->loop->statements[0];
+	Address publish_targets;
+	Address publish_source;
+	{
+		const Node *statement = p_for->loop->statements[p_for->loop->statements.size() - 1];
 		const Expr *receiver = nullptr;
 		const Expr *value = nullptr;
 		if (statement->type == Node::CALL) {
@@ -697,19 +699,35 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 		if (receiver) {
 			const Address targets = indexed(receiver);
 			const Address source = indexed(value);
-			if (targets.type.kind == GDScriptDataType::BUILTIN && targets.type.builtin_type == Variant::ARRAY &&
-					targets.type.has_container_element_type(0) && element(source) == Variant::VECTOR3) {
-				const GDScriptDataType type = targets.type.get_container_element_type(0);
-				if (type.kind == GDScriptDataType::NATIVE && type.native_type == SNAME("Node3D")) {
-					return codegen.generator->write_position_loop(p_range, targets, source);
-				}
+			if (targets.type.kind != GDScriptDataType::BUILTIN || targets.type.builtin_type != Variant::ARRAY ||
+					!targets.type.has_container_element_type(0) || element(source) != Variant::VECTOR3) {
+				return -1;
 			}
-			return -1;
+			const GDScriptDataType type = targets.type.get_container_element_type(0);
+			if (type.kind != GDScriptDataType::NATIVE || type.native_type != SNAME("Node3D")) {
+				return -1;
+			}
+			if (p_for->loop->statements.size() == 1) {
+				return codegen.generator->write_position_loop(p_range, targets, source);
+			}
+			publish_targets = targets;
+			publish_source = source;
 		}
 	}
 #endif
 	LocalVector<GDScriptCodeGenerator::ArrayStep> steps;
 	for (const auto *statement : p_for->loop->statements) {
+#ifndef _3D_DISABLED
+		if (publish_targets.mode != Address::NIL && steps.size() + 1 == p_for->loop->statements.size()) {
+			// Only publish the array we just updated. A callback-free setter
+			// cannot observe arithmetic on other indices.
+			if (steps.is_empty() || !same(steps[steps.size() - 1].dst, publish_source)) {
+				return -1;
+			}
+			steps.push_back({ publish_targets, publish_source, Address(), GDScriptFunction::ARRAY_PUBLISH_POSITION, int(Variant::VECTOR3), -1 });
+			break;
+		}
+#endif
 		if (statement->type != Node::ASSIGNMENT) {
 			return -1;
 		}
@@ -837,6 +855,11 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 				return -1;
 			}
 		}
+#ifndef _3D_DISABLED
+		if (publish_targets.mode != Address::NIL && (op == Loop::SUM || element(src) != Variant::VECTOR3)) {
+			return -1;
+		}
+#endif
 		steps.push_back({ dst, src, scale, int(op), int(element(src)), method });
 	}
 	return codegen.generator->write_array_loop(p_range, steps);
