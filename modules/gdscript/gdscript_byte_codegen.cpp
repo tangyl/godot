@@ -190,6 +190,10 @@ GDScriptFunction *GDScriptByteCodeGenerator::write_end() {
 		}
 		if (temporaries[i].type != Variant::NIL) {
 			function->temporary_slots.push_back(Pair(stack_index, temporaries[i].type));
+		} else if (!temporaries[i].can_contain_object && !function->_first_untracked_temporary) {
+			// In 4.7 a pooled slot keeps its first user's cleanup policy. A later
+			// use can therefore retain references even across statement boundaries.
+			function->_first_untracked_temporary = stack_index;
 		}
 	}
 
