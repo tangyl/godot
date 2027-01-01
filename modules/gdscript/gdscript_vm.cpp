@@ -515,7 +515,7 @@ void (*type_init_function_table[])(Variant *) = {
 
 // Keep native scratch space off the normal VM call frame. No Variant or
 // reference-counted operand can be observed between entry and write-back.
-static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count, const int *p_bindings, int p_binding_count, const int *p_end) {
+static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count, const int *p_bindings, int p_binding_count, int p_prefix_words, const int *p_end) {
 	using Loop = GDScriptFunction::UnboxedLoop;
 	const int *body = p_bindings + p_binding_count * Loop::BINDING_WORDS;
 	uint64_t integers[Loop::MAX_SLOTS];
@@ -536,9 +536,10 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 				break;
 		}
 	}
+	const int *first = body;
 	for (int64_t i = 0; i < p_count; i++) {
 		integers[0] = i;
-		for (const int *ins = body; ins < p_end; ins += Loop::OP_WORDS) {
+		for (const int *ins = first; ins < p_end; ins += Loop::OP_WORDS) {
 			const int d = ins[1];
 			const int a = ins[2];
 			const int b = ins[3];
@@ -573,6 +574,7 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 					break;
 			}
 		}
+		first = body + p_prefix_words;
 	}
 	for (const int *b = p_bindings; b < body; b += Loop::BINDING_WORDS) {
 		if (!b[3]) {
@@ -1027,14 +1029,14 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 			DISPATCH_OPCODE;
 
 			OPCODE(OPCODE_UNBOXED_LOOP) {
-				CHECK_SPACE(4);
+				CHECK_SPACE(5);
 				GET_VARIANT_PTR(count, 0);
 				const int binding_count = _code_ptr[ip + 2];
-				const int words = 4 + binding_count * UnboxedLoop::BINDING_WORDS + _code_ptr[ip + 3];
+				const int words = 5 + binding_count * UnboxedLoop::BINDING_WORDS + _code_ptr[ip + 3];
 				CHECK_SPACE(words);
 				const int64_t iterations = *VariantInternal::get_int(count);
 				if (iterations > 0) {
-					execute_unboxed_loop(variant_addresses, iterations, _code_ptr + ip + 4, binding_count, _code_ptr + ip + words);
+					execute_unboxed_loop(variant_addresses, iterations, _code_ptr + ip + 5, binding_count, _code_ptr[ip + 4], _code_ptr + ip + words);
 				}
 				ip += words;
 			}

@@ -806,14 +806,43 @@ void GDScriptByteCodeGenerator::write_unboxed_loop(const Address &p_count, const
 	append(p_count);
 	append(int(p_bindings.size()));
 	append(int(p_body.size()));
+	const int prefix_position = opcodes.size();
+	append(0);
+
+	// Mark every loop-carried dependency before considering any instruction.
+	// Register zero is the index. User variables have a binding, while
+	// temporaries have a single producer in program order.
+	using Loop = GDScriptFunction::UnboxedLoop;
+	bool varies[Loop::MAX_SLOTS] = { true };
 	for (const LoopBinding &binding : p_bindings) {
+		varies[binding.reg] = binding.write_back;
 		append(binding.address);
 		append(binding.address.type.builtin_type);
 		append(binding.reg);
 		append(int(binding.write_back));
 	}
-	for (int word : p_body) {
-		append(word);
+
+	// All supported operations are pure. Move invariant temporaries to a
+	// prefix executed once, only when there is at least one iteration.
+	const int start = opcodes.size();
+	int repeated[Loop::MAX_OPS];
+	int count = 0;
+	for (uint32_t i = 0; i < p_body.size(); i += Loop::OP_WORDS) {
+		const int dst = p_body[i + 1];
+		if (varies[dst] || varies[p_body[i + 2]] || varies[p_body[i + 3]]) {
+			varies[dst] = true;
+			repeated[count++] = i;
+		} else {
+			for (int j = 0; j < Loop::OP_WORDS; j++) {
+				append(p_body[i + j]);
+			}
+		}
+	}
+	opcodes.write[prefix_position] = opcodes.size() - start;
+	for (int i = 0; i < count; i++) {
+		for (int j = 0; j < Loop::OP_WORDS; j++) {
+			append(p_body[repeated[i] + j]);
+		}
 	}
 }
 
