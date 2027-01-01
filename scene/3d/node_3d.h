@@ -111,7 +111,6 @@ private:
 		// * Used for everything (when not using FTI)
 		// * Correct on the physics tick (when using FTI)
 		mutable Transform3D global_transform;
-		mutable Transform3D local_transform;
 
 		// Only used with FTI.
 		Transform3D local_transform_prev;
@@ -121,9 +120,10 @@ private:
 		mutable Vector3 scale = Vector3(1, 1, 1);
 		mutable RotationEditMode rotation_edit_mode = ROTATION_EDIT_MODE_EULER;
 
+		// Keep the local origin (at the end of Transform3D), dirty flags
+		// and child count together for frequent position updates.
+		mutable Transform3D local_transform;
 		mutable MTNumeric<uint32_t> dirty;
-
-		Viewport *viewport = nullptr;
 
 		bool top_level : 1;
 		bool inside_world : 1;
@@ -149,15 +149,15 @@ private:
 		bool fti_is_identity_xform : 1;
 		bool fti_processed : 1;
 
-		RID visibility_parent;
-
-		Node3D *parent = nullptr;
-
 		// An unordered vector of `Spatial` children only.
 		// This is a subset of the `Node::children`, purely
 		// an optimization for faster traversal.
 		LocalVector<Node3D *> node3d_children;
 		uint32_t index_in_parent = UINT32_MAX;
+
+		Viewport *viewport = nullptr;
+		RID visibility_parent;
+		Node3D *parent = nullptr;
 
 		ClientPhysicsInterpolationData *client_physics_interpolation_data = nullptr;
 
