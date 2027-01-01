@@ -215,6 +215,35 @@ static void *resolve_array_buffer(Variant &p_value, int p_element, int64_t p_cou
 	}
 }
 
+bool ArrayStorage::prepare_vector3_updates(const Step *p_steps, int p_size, int64_t p_count, Vector3Update *r_updates) {
+	if (p_size < 1 || p_size > 2 || p_count <= 0) {
+		return false;
+	}
+	Vector<Vector3> *dst[2];
+	const Vector<Vector3> *src[2];
+	for (int i = 0; i < p_size; i++) {
+		const Step &step = p_steps[i];
+		if (step.op != Loop::ADD_SCALED || step.element != Variant::VECTOR3 || step.scale->get_type() != Variant::FLOAT) {
+			return false;
+		}
+		dst[i] = static_cast<Vector<Vector3> *>(resolve_array_buffer(*step.dst, Variant::VECTOR3, p_count, true));
+		src[i] = static_cast<const Vector<Vector3> *>(resolve_array_buffer(*step.src, Variant::VECTOR3, p_count, false));
+		if (!dst[i] || !src[i]) {
+			return false;
+		}
+		r_updates[i].scale = *VariantInternal::get_float(step.scale);
+	}
+	// Resolve all writes before reading any pointer. The second step may
+	// read a vector detached by the first (or vice versa).
+	for (int i = 0; i < p_size; i++) {
+		r_updates[i].dst = dst[i]->ptrw();
+	}
+	for (int i = 0; i < p_size; i++) {
+		r_updates[i].src = src[i]->ptr();
+	}
+	return true;
+}
+
 const Vector3 *ArrayStorage::borrow_vector3_data(Variant &p_array, int64_t p_count) {
 	const auto *buffer = static_cast<const Vector<Vector3> *>(resolve_array_buffer(p_array, Variant::VECTOR3, p_count, false));
 	return buffer ? buffer->ptr() : nullptr;
