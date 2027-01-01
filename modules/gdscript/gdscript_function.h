@@ -176,6 +176,7 @@ public:
 		OPCODE_OPERATOR_VALIDATED,
 		OPCODE_ADD_VECTOR3,
 		OPCODE_SCALE_VECTOR3,
+		OPCODE_LEAF_RECURRENCE,
 		OPCODE_PUBLISH_POSITIONS,
 		OPCODE_ARRAY_LOOP,
 		OPCODE_UNBOXED_LOOP,
@@ -388,6 +389,8 @@ private:
 	};
 	InlineLeaf inline_leaf = InlineLeaf::NONE;
 	bool _try_inline_leaf(Variant **p_args, Variant &r_result) const;
+	InlineLeaf _resolve_loop_leaf(GDScriptInstance *p_instance, Variant **p_bases, int p_depth, int p_method, int p_element, bool p_scaled) const;
+	bool _try_leaf_recurrence(GDScriptInstance *p_instance, Variant **p_bases, const int *p_code, int p_depth) const;
 	bool _try_array_program(GDScriptInstance *p_instance, Variant **p_bases, const int *p_code, int p_depth) const;
 	Vector<GDScriptDataType> argument_types;
 	// NOTE: This is the expected return type, but coroutines can actually return a `GDScriptFunctionState` object.

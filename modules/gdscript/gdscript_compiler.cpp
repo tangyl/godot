@@ -681,15 +681,7 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 		Address scale;
 		Loop op;
 		int method = -1;
-		if (dst.mode == Address::NIL) {
-			dst = resolve(assign->assignee);
-			src = indexed(rhs);
-			if (assign->operation != Assignment::OP_ADDITION || (dst.mode != Address::LOCAL_VARIABLE && dst.mode != Address::FUNCTION_PARAMETER) ||
-					dst.type.kind != GDScriptDataType::BUILTIN || dst.type.builtin_type != element(src)) {
-				return -1;
-			}
-			op = Loop::SUM;
-		} else if (rhs->type == Node::CALL) {
+		if (rhs->type == Node::CALL) {
 			// Only bare self calls with an exact, side-effect-free argument
 			// list are candidates. The live leaf is checked by the VM.
 			const auto *call = static_cast<const GDScriptParser::CallNode *>(rhs);
@@ -699,8 +691,32 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 					call->get_callee_type() != Node::IDENTIFIER || (call->arguments.size() != 2 && call->arguments.size() != 3) ||
 					name == SNAME("new") || name == SNAME("_ready") || name == SNAME("free") ||
 					GDScriptParser::get_builtin_type(name) < Variant::VARIANT_MAX || Variant::has_utility_function(name) ||
-					GDScriptUtilityFunctions::function_exists(name) || ClassDB::has_method(codegen.script->native->get_name(), name) ||
-					!same(dst, indexed(call->arguments[0]))) {
+					GDScriptUtilityFunctions::function_exists(name) || ClassDB::has_method(codegen.script->native->get_name(), name)) {
+				return -1;
+			}
+			if (dst.mode == Address::NIL) {
+				// One accumulator, with loop-invariant operands in distinct stack
+				// slots. The count was already copied by the normal for setup.
+				auto local = [](const Address &p_addr, Variant::Type p_type) {
+					return (p_addr.mode == Address::LOCAL_VARIABLE || p_addr.mode == Address::FUNCTION_PARAMETER) &&
+							p_addr.type.kind == GDScriptDataType::BUILTIN && p_addr.type.builtin_type == p_type;
+				};
+				dst = resolve(assign->assignee);
+				src = resolve(call->arguments[1]);
+				const Variant::Type type = dst.type.builtin_type;
+				if (p_for->loop->statements.size() != 1 || (type != Variant::INT && type != Variant::FLOAT && type != Variant::VECTOR3) ||
+						!local(dst, type) || !local(src, type) || same(dst, src) || !same(dst, resolve(call->arguments[0]))) {
+					return -1;
+				}
+				if (call->arguments.size() == 3) {
+					scale = resolve(call->arguments[2]);
+					if (!local(scale, type == Variant::INT ? Variant::INT : Variant::FLOAT) || same(dst, scale)) {
+						return -1;
+					}
+				}
+				return codegen.generator->write_leaf_recurrence(p_range, dst, src, scale, codegen.generator->add_or_get_name(name));
+			}
+			if (!same(dst, indexed(call->arguments[0]))) {
 				return -1;
 			}
 			src = indexed(call->arguments[1]);
@@ -717,6 +733,14 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 				op = Loop::ADD;
 			}
 			method = codegen.generator->add_or_get_name(name);
+		} else if (dst.mode == Address::NIL) {
+			dst = resolve(assign->assignee);
+			src = indexed(rhs);
+			if (assign->operation != Assignment::OP_ADDITION || (dst.mode != Address::LOCAL_VARIABLE && dst.mode != Address::FUNCTION_PARAMETER) ||
+					dst.type.kind != GDScriptDataType::BUILTIN || dst.type.builtin_type != element(src)) {
+				return -1;
+			}
+			op = Loop::SUM;
 		} else {
 			if (assign->operation == Assignment::OP_NONE) {
 				op = Loop::COPY;

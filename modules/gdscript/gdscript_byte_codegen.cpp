@@ -801,6 +801,19 @@ void GDScriptByteCodeGenerator::write_end_ternary() {
 	ternary_result.pop_back();
 }
 
+int GDScriptByteCodeGenerator::write_leaf_recurrence(bool p_range, const Address &p_dst, const Address &p_src, const Address &p_scale, int p_method) {
+	append_opcode(GDScriptFunction::OPCODE_LEAF_RECURRENCE);
+	append(p_range ? for_range_to_variables.back()->get() : for_container_variables.back()->get());
+	append(p_dst);
+	append(p_src);
+	append(p_scale);
+	append(p_scale.mode != Address::NIL ? 3 : 2);
+	append(p_method);
+	const int exit_jump = opcodes.size();
+	append(0);
+	return exit_jump;
+}
+
 int GDScriptByteCodeGenerator::write_position_loop(bool p_range, const Address &p_targets, const Address &p_source) {
 	append_opcode(GDScriptFunction::OPCODE_PUBLISH_POSITIONS);
 	append(p_range ? for_range_to_variables.back()->get() : for_container_variables.back()->get());

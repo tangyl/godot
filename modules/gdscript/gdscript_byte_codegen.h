@@ -497,6 +497,7 @@ public:
 	virtual void write_ternary_true_expr(const Address &p_expr) override;
 	virtual void write_ternary_false_expr(const Address &p_expr) override;
 	virtual void write_end_ternary() override;
+	virtual int write_leaf_recurrence(bool p_range, const Address &p_dst, const Address &p_src, const Address &p_scale, int p_method) override;
 	virtual int write_position_loop(bool p_range, const Address &p_targets, const Address &p_source) override;
 	virtual int write_array_loop(bool p_range, const LocalVector<ArrayStep> &p_steps) override;
 	virtual void end_array_loop(int p_jump) override { patch_jump(p_jump); }
