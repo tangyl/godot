@@ -395,6 +395,10 @@ private:
 	List<StackDebug> stack_debug;
 
 	Vector<int> code;
+	// Optional arithmetic leaf program. Keep normal bytecode for conversion,
+	// introspection and any call whose arguments do not match exactly.
+	Vector<int> unboxed_leaf;
+	bool _try_call_unboxed(const Variant **p_args, Variant &r_result) const;
 	Vector<int> default_arguments;
 	Vector<Variant> constants;
 	HashMap<StringName, Variant> constant_map;

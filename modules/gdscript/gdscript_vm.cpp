@@ -513,11 +513,10 @@ void (*type_init_function_table[])(Variant *) = {
 #define METHOD_CALL_ON_NULL_VALUE_ERROR(method_pointer) "Cannot call method '" + (method_pointer)->get_name() + "' on a null value."
 #define METHOD_CALL_ON_FREED_INSTANCE_ERROR(method_pointer) "Cannot call method '" + (method_pointer)->get_name() + "' on a previously freed instance."
 
-// Keep native scratch space off the normal VM call frame. No Variant or
-// reference-counted operand can be observed between entry and write-back.
-static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count, const int *p_bindings, int p_binding_count, int p_prefix_words, const int *p_end) {
+// Scratch space is local to an arithmetic region. Native slots are loaded
+// at entry or defined by an earlier instruction, and never own references.
+struct GDScriptArithmeticRegisters {
 	using Loop = GDScriptFunction::UnboxedLoop;
-	const int *body = p_bindings + p_binding_count * Loop::BINDING_WORDS;
 	uint64_t integers[Loop::MAX_SLOTS];
 	double floats[Loop::MAX_SLOTS];
 	// Vector3's default constructor clears all three components, even for
@@ -540,21 +539,21 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 	};
 	VectorSlot vectors[Loop::MAX_SLOTS];
 
-	for (const int *b = p_bindings; b < body; b += Loop::BINDING_WORDS) {
-		const Variant *src = &p_bases[b[0] >> GDScriptFunction::ADDR_BITS][b[0] & GDScriptFunction::ADDR_MASK];
-		switch (b[1]) {
+	_FORCE_INLINE_ void load(int p_slot, int p_type, const Variant *p_source) {
+		switch (p_type) {
 			case Variant::INT:
-				integers[b[2]] = *VariantInternal::get_int(src);
+				integers[p_slot] = *VariantInternal::get_int(p_source);
 				break;
 			case Variant::FLOAT:
-				floats[b[2]] = *VariantInternal::get_float(src);
+				floats[p_slot] = *VariantInternal::get_float(p_source);
 				break;
 			case Variant::VECTOR3:
-				vectors[b[2]].set(*VariantInternal::get_vector3(src));
+				vectors[p_slot].set(*VariantInternal::get_vector3(p_source));
 				break;
 		}
 	}
-	auto execute = [&](const int *p_first, const int *p_limit) {
+
+	_FORCE_INLINE_ void execute(const int *p_first, const int *p_limit) {
 		for (const int *ins = p_first; ins < p_limit; ins += Loop::OP_WORDS) {
 			const int d = ins[1];
 			const int a = ins[2];
@@ -590,10 +589,50 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 					break;
 			}
 		}
-	};
+	}
+};
+
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+_NO_INLINE_ bool GDScriptFunction::_try_call_unboxed(const Variant **p_args, Variant &r_result) const {
+	GDScriptArithmeticRegisters regs;
+	const int *program = unboxed_leaf.ptr();
+	const int *cursor = program + 2;
+	for (int i = 0; i < _argument_count; i++) {
+		const int type = *cursor++;
+		if (unlikely(p_args[i]->get_type() != type)) {
+			return false;
+		}
+		regs.load(i + 1, type, p_args[i]);
+	}
+	for (int i = 0; i < program[1]; i++, cursor += 2) {
+		const Variant *value = &_constants_ptr[cursor[1]];
+		regs.load(cursor[0], value->get_type(), value);
+	}
+	regs.execute(cursor, program + unboxed_leaf.size());
+	const int result = program[0];
+	VariantInternal::initialize(&r_result, return_type.builtin_type);
+	if (return_type.builtin_type == Variant::INT) {
+		*VariantInternal::get_int(&r_result) = int64_t(regs.integers[result]);
+	} else {
+		*VariantInternal::get_float(&r_result) = regs.floats[result];
+	}
+	return true;
+}
+#endif
+
+// Keep native scratch space off the normal VM call frame. No Variant or
+// reference-counted operand can be observed between entry and write-back.
+static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count, const int *p_bindings, int p_binding_count, int p_prefix_words, const int *p_end) {
+	using Loop = GDScriptFunction::UnboxedLoop;
+	const int *body = p_bindings + p_binding_count * Loop::BINDING_WORDS;
+	GDScriptArithmeticRegisters regs;
+	for (const int *b = p_bindings; b < body; b += Loop::BINDING_WORDS) {
+		const Variant *src = &p_bases[b[0] >> GDScriptFunction::ADDR_BITS][b[0] & GDScriptFunction::ADDR_MASK];
+		regs.load(b[2], b[1], src);
+	}
 	const int *repeat = body + p_prefix_words;
 	if (p_prefix_words > 0) {
-		execute(body, repeat);
+		regs.execute(body, repeat);
 	}
 
 	// One accumulation with an invariant increment can stay in a C++ local
@@ -601,24 +640,24 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 	if (p_end - repeat == Loop::OP_WORDS && repeat[1] == repeat[2] && repeat[1] != repeat[3] && repeat[3] != 0 &&
 			(repeat[0] == Loop::FADD || repeat[0] == Loop::VADD)) {
 		if (repeat[0] == Loop::FADD) {
-			double value = floats[repeat[1]];
-			const double delta = floats[repeat[3]];
+			double value = regs.floats[repeat[1]];
+			const double delta = regs.floats[repeat[3]];
 			for (int64_t i = 0; i < p_count; i++) {
 				value += delta;
 			}
-			floats[repeat[1]] = value;
+			regs.floats[repeat[1]] = value;
 		} else {
-			Vector3 value = vectors[repeat[1]].get();
-			const Vector3 delta = vectors[repeat[3]].get();
+			Vector3 value = regs.vectors[repeat[1]].get();
+			const Vector3 delta = regs.vectors[repeat[3]].get();
 			for (int64_t i = 0; i < p_count; i++) {
 				value += delta;
 			}
-			vectors[repeat[1]].set(value);
+			regs.vectors[repeat[1]].set(value);
 		}
 	} else {
 		for (int64_t i = 0; i < p_count; i++) {
-			integers[0] = i;
-			execute(repeat, p_end);
+			regs.integers[0] = i;
+			regs.execute(repeat, p_end);
 		}
 	}
 	for (const int *b = p_bindings; b < body; b += Loop::BINDING_WORDS) {
@@ -628,13 +667,13 @@ static _NO_INLINE_ void execute_unboxed_loop(Variant **p_bases, int64_t p_count,
 		Variant *dst = &p_bases[GDScriptFunction::ADDR_TYPE_STACK][b[0] & GDScriptFunction::ADDR_MASK];
 		switch (b[1]) {
 			case Variant::INT:
-				*VariantInternal::get_int(dst) = int64_t(integers[b[2]]);
+				*VariantInternal::get_int(dst) = int64_t(regs.integers[b[2]]);
 				break;
 			case Variant::FLOAT:
-				*VariantInternal::get_float(dst) = floats[b[2]];
+				*VariantInternal::get_float(dst) = regs.floats[b[2]];
 				break;
 			case Variant::VECTOR3:
-				*VariantInternal::get_vector3(dst) = vectors[b[2]].get();
+				*VariantInternal::get_vector3(dst) = regs.vectors[b[2]].get();
 				break;
 		}
 	}
@@ -725,6 +764,16 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				defarg = _argument_count - p_argcount;
 			}
 		}
+
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+		// A RefCounted self can observe the normal stack's reference changes.
+		// Keep that path, argument conversion and resumed frames intact.
+		if (!unboxed_leaf.is_empty() && p_argcount == _argument_count && (!p_instance || !p_instance->owner->is_ref_counted()) &&
+				_try_call_unboxed(p_args, retvalue)) {
+			call_depth--;
+			return retvalue;
+		}
+#endif
 
 		alloca_size = sizeof(Variant *) * FIXED_ADDRESSES_MAX + sizeof(Variant *) * _instruction_args_size + sizeof(Variant) * _stack_size;
 
