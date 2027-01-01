@@ -656,6 +656,25 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 		if (assign->use_conversion_assign) {
 			return -1;
 		}
+#ifndef _3D_DISABLED
+		// Only a standalone actors[i].position = positions[i] may call out
+		// to the scene layer. Never reorder a setter with array arithmetic.
+		if (p_for->loop->statements.size() == 1 && assign->operation == Assignment::OP_NONE && assign->assignee->type == Node::SUBSCRIPT) {
+			const auto *property = static_cast<const GDScriptParser::SubscriptNode *>(assign->assignee);
+			if (property->is_attribute && property->attribute->name == SNAME("position")) {
+				const Address targets = indexed(property->base);
+				const Address source = indexed(assign->assigned_value);
+				if (targets.type.kind == GDScriptDataType::BUILTIN && targets.type.builtin_type == Variant::ARRAY &&
+						targets.type.has_container_element_type(0) && element(source) == Variant::VECTOR3) {
+					const GDScriptDataType type = targets.type.get_container_element_type(0);
+					if (type.kind == GDScriptDataType::NATIVE && type.native_type == SNAME("Node3D")) {
+						return codegen.generator->write_position_loop(p_range, targets, source);
+					}
+				}
+				return -1;
+			}
+		}
+#endif
 		const Expr *rhs = assign->assigned_value;
 		Address dst = indexed(assign->assignee);
 		Address src;

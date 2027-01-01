@@ -215,6 +215,11 @@ static void *resolve_array_buffer(Variant &p_value, int p_element, int64_t p_cou
 	}
 }
 
+const Vector3 *ArrayStorage::borrow_vector3_data(Variant &p_array, int64_t p_count) {
+	const auto *buffer = static_cast<const Vector<Vector3> *>(resolve_array_buffer(p_array, Variant::VECTOR3, p_count, false));
+	return buffer ? buffer->ptr() : nullptr;
+}
+
 template <typename T>
 static void execute_array_step(const ArrayStorage::Step &p_step, const ArrayLoopBuffers &p_buffers, int64_t p_count) {
 	using Loop = ArrayStorage::Loop;

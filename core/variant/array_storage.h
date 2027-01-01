@@ -33,6 +33,7 @@
 #include <cstdint>
 
 class Array;
+struct Vector3;
 class Variant;
 
 // Internal value-based access. C++ reference APIs keep their normal lifetime.
@@ -47,6 +48,9 @@ struct Step {
 	int element;
 };
 bool try_program(const Step *p_steps, int p_size, int64_t p_count);
+
+// Borrow only across a callback-free region that cannot mutate the source.
+const Vector3 *borrow_vector3_data(Variant &p_array, int64_t p_count);
 
 void get_indexed(const Array &p_array, int64_t p_index, Variant *r_value, bool *r_oob);
 void set_indexed(Array &p_array, int64_t p_index, const Variant *p_value, bool *r_oob);

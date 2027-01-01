@@ -153,6 +153,17 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 
 				incr += 4;
 			} break;
+			case OPCODE_PUBLISH_POSITIONS: {
+				text += "publish positions ";
+				text += DADDR(1);
+				text += " targets=";
+				text += DADDR(2);
+				text += " source=";
+				text += DADDR(3);
+				text += " exit=";
+				text += itos(_code_ptr[ip + 4]);
+				incr += 5;
+			} break;
 			case OPCODE_ARRAY_LOOP: {
 				const int steps = _code_ptr[ip + 2];
 				text += "array loop ";
