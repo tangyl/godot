@@ -251,6 +251,200 @@ static bool _can_use_validate_call(const MethodBind *p_method, const Vector<GDSc
 	return true;
 }
 
+// Lower a whole straight-line loop or leave it to normal code generation.
+// Register 0 is the iteration index. Bindings live only at the loop boundaries.
+struct GDScriptCompiler::UnboxedLoopBuilder {
+	using Address = GDScriptCodeGenerator::Address;
+	using Loop = GDScriptFunction::UnboxedLoop;
+	using Identifier = GDScriptParser::IdentifierNode;
+	using Expression = GDScriptParser::ExpressionNode;
+	using Assignment = GDScriptParser::AssignmentNode;
+
+	struct Slot {
+		Address address;
+		Variant constant;
+		Variant::Type type = Variant::NIL;
+		bool write_back = false;
+	};
+
+	CodeGen &codegen;
+	const StringName iterator;
+	LocalVector<Slot> slots;
+	LocalVector<int> body;
+
+	UnboxedLoopBuilder(CodeGen &p_codegen, const StringName &p_iterator) :
+			codegen(p_codegen), iterator(p_iterator) {
+		slots.resize(1);
+		slots[0].type = Variant::INT;
+	}
+
+	int allocate(Variant::Type p_type) {
+		if (slots.size() >= Loop::MAX_SLOTS || (p_type != Variant::INT && p_type != Variant::FLOAT)) {
+			return -1;
+		}
+		int reg = slots.size();
+		slots.resize(reg + 1);
+		slots[reg].type = p_type;
+		return reg;
+	}
+
+	int bind(const Expression *p_expr, bool p_write) {
+		if (p_expr->is_constant && !p_write) {
+			int reg = allocate(p_expr->reduced_value.get_type());
+			if (reg >= 0) {
+				slots[reg].constant = p_expr->reduced_value;
+			}
+			return reg;
+		}
+		if (p_expr->type != GDScriptParser::Node::IDENTIFIER) {
+			return -1;
+		}
+		const Identifier *id = static_cast<const Identifier *>(p_expr);
+		if (id->name == iterator) {
+			return !p_write && id->source == Identifier::LOCAL_ITERATOR ? 0 : -1;
+		}
+
+		const Address *address = nullptr;
+		if (id->source == Identifier::LOCAL_VARIABLE) {
+			address = codegen.locals.getptr(id->name);
+		} else if (id->source == Identifier::FUNCTION_PARAMETER) {
+			address = codegen.parameters.getptr(id->name);
+		}
+		if (!address || address->type.kind != GDScriptDataType::BUILTIN ||
+				(address->mode != Address::LOCAL_VARIABLE && address->mode != Address::FUNCTION_PARAMETER)) {
+			return -1;
+		}
+		for (uint32_t i = 1; i < slots.size(); i++) {
+			if (slots[i].address.mode == address->mode && slots[i].address.address == address->address) {
+				slots[i].write_back |= p_write;
+				return i;
+			}
+		}
+		int reg = allocate(address->type.builtin_type);
+		if (reg >= 0) {
+			slots[reg].address = *address;
+			slots[reg].write_back = p_write;
+		}
+		return reg;
+	}
+
+	int emit(Variant::Operator p_op, int p_a, int p_b, int p_target) {
+		if (p_a < 0 || p_b < 0 || body.size() >= Loop::MAX_OPS * Loop::OP_WORDS) {
+			return -1;
+		}
+		const Variant::Type type = slots[p_a].type;
+		const Variant::Type right = slots[p_b].type;
+		Loop::Op op;
+		if (type == Variant::INT && right == Variant::INT && p_op == Variant::OP_ADD) {
+			op = Loop::IADD;
+		} else if (type == Variant::INT && right == Variant::INT && p_op == Variant::OP_SUBTRACT) {
+			op = Loop::ISUB;
+		} else if (type == Variant::INT && right == Variant::INT && p_op == Variant::OP_MULTIPLY) {
+			op = Loop::IMUL;
+		} else if (type == Variant::FLOAT && right == Variant::FLOAT && p_op == Variant::OP_ADD) {
+			op = Loop::FADD;
+		} else if (type == Variant::FLOAT && right == Variant::FLOAT && p_op == Variant::OP_SUBTRACT) {
+			op = Loop::FSUB;
+		} else if (type == Variant::FLOAT && right == Variant::FLOAT && p_op == Variant::OP_MULTIPLY) {
+			op = Loop::FMUL;
+		} else {
+			return -1;
+		}
+		int dst = p_target < 0 ? allocate(type) : p_target;
+		if (dst < 0 || slots[dst].type != type) {
+			return -1;
+		}
+		body.push_back(op);
+		body.push_back(dst);
+		body.push_back(p_a);
+		body.push_back(p_b);
+		return dst;
+	}
+
+	int expression(const Expression *p_expr, int p_target = -1, int p_depth = 0) {
+		if (p_depth >= Loop::MAX_OPS) {
+			return -1;
+		}
+		if (p_expr->type != GDScriptParser::Node::BINARY_OPERATOR || p_expr->is_constant) {
+			// Bare assignment and copies need the full assignment semantics.
+			return p_target == -1 ? bind(p_expr, false) : -1;
+		}
+		const auto *binary = static_cast<const GDScriptParser::BinaryOpNode *>(p_expr);
+		int left = expression(binary->left_operand, -1, p_depth + 1);
+		if (left < 0) {
+			return -1;
+		}
+		int right = expression(binary->right_operand, -1, p_depth + 1);
+		return emit(binary->variant_op, left, right, p_target);
+	}
+
+	bool build(const GDScriptParser::SuiteNode *p_block) {
+		if (p_block->statements.is_empty() || p_block->statements.size() > Loop::MAX_OPS) {
+			return false;
+		}
+		for (const auto *statement : p_block->statements) {
+			if (statement->type != GDScriptParser::Node::ASSIGNMENT) {
+				return false;
+			}
+			const auto *assignment = static_cast<const Assignment *>(statement);
+			int dst = bind(assignment->assignee, true);
+			if (dst < 0 || assignment->use_conversion_assign) {
+				return false;
+			}
+			if (assignment->operation == Assignment::OP_NONE) {
+				if (expression(assignment->assigned_value, dst) < 0) {
+					return false;
+				}
+			} else if (emit(assignment->variant_op, dst, expression(assignment->assigned_value), dst) < 0) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	void write(const Address &p_count) {
+		LocalVector<GDScriptCodeGenerator::LoopBinding> bindings;
+		for (uint32_t i = 1; i < slots.size(); i++) {
+			const Slot &slot = slots[i];
+			if (slot.constant.get_type() != Variant::NIL) {
+				bindings.push_back({ codegen.add_constant(slot.constant), int(i), false });
+			} else if (slot.address.mode != Address::NIL) {
+				bindings.push_back({ slot.address, int(i), slot.write_back });
+			}
+		}
+		codegen.generator->write_unboxed_loop(p_count, bindings, body);
+	}
+};
+
+bool GDScriptCompiler::_try_unboxed_loop(CodeGen &codegen, Error &r_error, const GDScriptParser::ForNode *p_for) {
+#ifdef DEBUG_ENABLED
+	return false;
+#else
+	GDScriptLanguage *language = GDScriptLanguage::get_singleton();
+	if (language->should_track_call_stack() || language->should_track_locals() || p_for->use_conversion_assign) {
+		return false;
+	}
+	const GDScriptDataType count_type = _gdtype_from_datatype(p_for->list->get_datatype(), codegen.script);
+	if (count_type.kind != GDScriptDataType::BUILTIN || count_type.builtin_type != Variant::INT) {
+		return false;
+	}
+	UnboxedLoopBuilder plan(codegen, p_for->variable->name);
+	if (!plan.build(p_for->loop)) {
+		return false;
+	}
+
+	// Do not emit any code until the full body is known to be safe.
+	const GDScriptCodeGenerator::Address count = _parse_expression(codegen, r_error, p_for->list);
+	if (r_error == OK) {
+		plan.write(count);
+		if (count.mode == GDScriptCodeGenerator::Address::TEMPORARY) {
+			codegen.generator->pop_temporary();
+		}
+	}
+	return true;
+#endif
+}
+
 bool GDScriptCompiler::_try_add_scaled_vector3(CodeGen &codegen, const GDScriptCodeGenerator::Address &p_target, const GDScriptParser::AssignmentNode *p_assignment) {
 #ifdef DEBUG_ENABLED
 	return false;
@@ -2102,6 +2296,13 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 			} break;
 			case GDScriptParser::Node::FOR: {
 				const GDScriptParser::ForNode *for_n = static_cast<const GDScriptParser::ForNode *>(s);
+
+				if (_try_unboxed_loop(codegen, err, for_n)) {
+					if (err) {
+						return err;
+					}
+					break;
+				}
 
 				// Add an extra block, since the iterator and @special locals belong to the loop scope.
 				// Also we use custom logic to clear block locals.

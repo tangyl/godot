@@ -153,6 +153,17 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 
 				incr += 4;
 			} break;
+			case OPCODE_UNBOXED_LOOP: {
+				const int bindings = _code_ptr[ip + 2];
+				const int body_words = _code_ptr[ip + 3];
+				text += "unboxed loop ";
+				text += DADDR(1);
+				text += " bindings=";
+				text += itos(bindings);
+				text += " ops=";
+				text += itos(body_words / UnboxedLoop::OP_WORDS);
+				incr += 4 + bindings * UnboxedLoop::BINDING_WORDS + body_words;
+			} break;
 			case OPCODE_ADD_SCALED_VECTOR3: {
 				text += "vector3 operator ";
 				text += DADDR(1);

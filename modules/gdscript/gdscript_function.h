@@ -149,11 +149,30 @@ public:
 
 class GDScriptFunction {
 public:
+	// Bytecode layout: opcode, count address, binding count, body words,
+	// [address, type, register, write-back]..., [op, destination, a, b]...
+	struct UnboxedLoop {
+		static constexpr int MAX_SLOTS = 16;
+		static constexpr int MAX_OPS = 16;
+		static constexpr int BINDING_WORDS = 4;
+		static constexpr int OP_WORDS = 4;
+
+		enum Op {
+			IADD,
+			ISUB,
+			IMUL,
+			FADD,
+			FSUB,
+			FMUL,
+		};
+	};
+
 	enum Opcode {
 		OPCODE_OPERATOR,
 		OPCODE_OPERATOR_VALIDATED,
 		OPCODE_ADD_VECTOR3,
 		OPCODE_SCALE_VECTOR3,
+		OPCODE_UNBOXED_LOOP,
 		OPCODE_ADD_SCALED_VECTOR3,
 		OPCODE_GET_PACKED_VECTOR3,
 		OPCODE_SET_PACKED_VECTOR3,
