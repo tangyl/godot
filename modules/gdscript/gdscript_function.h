@@ -408,7 +408,7 @@ private:
 	int _argument_count = 0;
 	int _vararg_index = -1;
 	int _stack_size = 0;
-	int _first_untracked_temporary = 0;
+	int _first_pooled_temporary = 0;
 	int _instruction_args_size = 0;
 
 	SelfList<GDScriptFunction> function_list{ this };
