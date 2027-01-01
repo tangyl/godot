@@ -729,7 +729,18 @@ Transform3D Node3D::get_relative_transform(const Node *p_parent) const {
 void Node3D::set_position(const Vector3 &p_position) {
 	ERR_THREAD_GUARD;
 	data.local_transform.origin = p_position;
-	_propagate_transform_changed(this);
+#ifndef TOOLS_ENABLED
+	// A leaf without global notifications only needs its own dirty bits.
+	// Local notifications and interpolation still run after this update.
+	if (data.node3d_children.is_empty() && !data.notify_transform) {
+		if (is_inside_tree()) {
+			_set_dirty_bits(DIRTY_GLOBAL_TRANSFORM | DIRTY_GLOBAL_INTERPOLATED_TRANSFORM);
+		}
+	} else
+#endif
+	{
+		_propagate_transform_changed(this);
+	}
 	if (data.notify_local_transform) {
 		notification(NOTIFICATION_LOCAL_TRANSFORM_CHANGED);
 	}
