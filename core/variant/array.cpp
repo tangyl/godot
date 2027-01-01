@@ -221,13 +221,13 @@ const Vector3 *ArrayStorage::borrow_vector3_data(Variant &p_array, int64_t p_cou
 }
 
 template <typename T>
-static void execute_array_step(const ArrayStorage::Step &p_step, const ArrayLoopBuffers &p_buffers, int64_t p_count) {
+static void execute_array_step(const ArrayStorage::Step &p_step, const ArrayLoopBuffers &p_buffers, int64_t p_begin, int64_t p_end) {
 	using Loop = ArrayStorage::Loop;
 	const Vector<T> &source = *static_cast<const Vector<T> *>(p_buffers.src);
 	if (p_step.op == Loop::SUM) {
 		const T *src = source.ptr();
 		T sum = VariantInternalAccessor<T>::get(p_step.dst);
-		for (int64_t i = 0; i < p_count; i++) {
+		for (int64_t i = p_begin; i < p_end; i++) {
 			if constexpr (std::is_same_v<T, int64_t>) {
 				sum = int64_t(uint64_t(sum) + uint64_t(src[i]));
 			} else {
@@ -240,12 +240,12 @@ static void execute_array_step(const ArrayStorage::Step &p_step, const ArrayLoop
 	T *dst = static_cast<Vector<T> *>(p_buffers.dst)->ptrw();
 	const T *src = source.ptr();
 	if (p_step.op == Loop::COPY) {
-		for (int64_t i = 0; i < p_count; i++) {
+		for (int64_t i = p_begin; i < p_end; i++) {
 			dst[i] = src[i];
 		}
 	} else if (p_step.op == Loop::ADD || p_step.op == Loop::SUBTRACT) {
 		const bool add = p_step.op == Loop::ADD;
-		for (int64_t i = 0; i < p_count; i++) {
+		for (int64_t i = p_begin; i < p_end; i++) {
 			if constexpr (std::is_same_v<T, int64_t>) {
 				dst[i] = int64_t(add ? uint64_t(dst[i]) + uint64_t(src[i]) : uint64_t(dst[i]) - uint64_t(src[i]));
 			} else {
@@ -255,16 +255,16 @@ static void execute_array_step(const ArrayStorage::Step &p_step, const ArrayLoop
 	} else if constexpr (!std::is_same_v<T, int64_t>) {
 		const double scale = *VariantInternal::get_float(p_step.scale);
 		if (p_step.op == Loop::SCALE) {
-			for (int64_t i = 0; i < p_count; i++) {
+			for (int64_t i = p_begin; i < p_end; i++) {
 				dst[i] = src[i] * scale;
 			}
 		} else if (p_step.op == Loop::ADD_SCALED) {
-			for (int64_t i = 0; i < p_count; i++) {
+			for (int64_t i = p_begin; i < p_end; i++) {
 				const T delta = src[i] * scale;
 				dst[i] += delta;
 			}
 		} else {
-			for (int64_t i = 0; i < p_count; i++) {
+			for (int64_t i = p_begin; i < p_end; i++) {
 				const T delta = src[i] * scale;
 				dst[i] -= delta;
 			}
@@ -272,12 +272,18 @@ static void execute_array_step(const ArrayStorage::Step &p_step, const ArrayLoop
 	}
 }
 
-bool ArrayStorage::try_program(const Step *p_steps, int p_size, int64_t p_count) {
+bool ArrayStorage::try_program(const Step *p_steps, int p_size, int64_t p_count, int64_t p_begin, int64_t p_end) {
 	if (p_count <= 0) {
 		return true;
 	}
-	// Preflight the entire program before touching any destination. A miss
-	// must be free to execute the original bytecode from the first element.
+	if (p_end < 0) {
+		p_end = p_count;
+	}
+	if (p_begin < 0 || p_end < p_begin || p_end > p_count) {
+		return false;
+	}
+	// Recheck every operand to the original bound, even for a partial
+	// segment. A preceding script callback can resize or rebind any array.
 	ArrayLoopBuffers buffers[MAX_STEPS];
 	for (int i = 0; i < p_size; i++) {
 		const Step &step = p_steps[i];
@@ -306,16 +312,16 @@ bool ArrayStorage::try_program(const Step *p_steps, int p_size, int64_t p_count)
 		const Step &step = p_steps[i];
 		switch (step.element) {
 			case Variant::INT:
-				execute_array_step<int64_t>(step, buffers[i], p_count);
+				execute_array_step<int64_t>(step, buffers[i], p_begin, p_end);
 				break;
 			case Variant::FLOAT:
-				execute_array_step<double>(step, buffers[i], p_count);
+				execute_array_step<double>(step, buffers[i], p_begin, p_end);
 				break;
 			case Variant::VECTOR2:
-				execute_array_step<Vector2>(step, buffers[i], p_count);
+				execute_array_step<Vector2>(step, buffers[i], p_begin, p_end);
 				break;
 			case Variant::VECTOR3:
-				execute_array_step<Vector3>(step, buffers[i], p_count);
+				execute_array_step<Vector3>(step, buffers[i], p_begin, p_end);
 				break;
 		}
 	}

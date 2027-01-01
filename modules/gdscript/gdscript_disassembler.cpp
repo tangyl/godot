@@ -1325,6 +1325,19 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 				incr += 5;
 			} break;
 				DISASSEMBLE_ITERATE_TYPES(DISASSEMBLE_ITERATE);
+			case OPCODE_ITERATE_POSITION: {
+				text += "for-position ";
+				text += DADDR(3);
+				text += " in ";
+				text += DADDR(2);
+				text += " counter ";
+				text += DADDR(1);
+				text += " end ";
+				text += itos(_code_ptr[ip + 4]);
+				text += " guard ";
+				text += itos(_code_ptr[ip + 5]);
+				incr += 6;
+			} break;
 			case OPCODE_ITERATE_RANGE: {
 				text += "for-loop ";
 				text += DADDR(4);
