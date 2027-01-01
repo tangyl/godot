@@ -923,6 +923,35 @@ _NO_INLINE_ bool GDScriptFunction::_try_leaf_recurrence(GDScriptInstance *p_inst
 	return false;
 }
 
+// Skipping the body also skips writes to its temporary slots. Overwriting
+// a retained reference there could run user code before the first node write.
+// Inspect the live frame so that branches and loop back edges are covered.
+// Keep the original bytecode in charge of exactly when to release references.
+_FORCE_INLINE_ bool GDScriptFunction::_may_skip_loop_temporaries(const Variant *p_stack, const Variant *p_source) const {
+	if (_first_pooled_temporary) {
+		for (int i = _first_pooled_temporary; i < _stack_size; i++) {
+			switch (p_stack[i].get_type()) {
+				case Variant::ARRAY:
+					// A ternary selecting the position array can leave a second
+					// reference here. The source local or member keeps that exact
+					// array alive, and publication still requires native Vector3 data.
+					if (p_source && p_source->get_type() == Variant::ARRAY &&
+							VariantInternal::get_array(p_source)->is_same_instance(*VariantInternal::get_array(&p_stack[i]))) {
+						break;
+					}
+					return false;
+				case Variant::OBJECT:
+				case Variant::DICTIONARY:
+				case Variant::CALLABLE:
+					return false;
+				default:
+					break;
+			}
+		}
+	}
+	return true;
+}
+
 // Keep array plan scratch space and method resolution off ordinary VM frames.
 // The compiler emits this instruction only for non-debug builds.
 _NO_INLINE_ bool GDScriptFunction::_try_array_program(GDScriptInstance *p_instance, Variant **p_bases, const int *p_code, int p_depth) const {
@@ -933,6 +962,9 @@ _NO_INLINE_ bool GDScriptFunction::_try_array_program(GDScriptInstance *p_instan
 	const int last = 4 + 6 * (p_code[2] - 1);
 	const bool publish = p_code[last + 3] == ARRAY_PUBLISH_POSITION;
 	const int size = p_code[2] - int(publish);
+	if (!_may_skip_loop_temporaries(p_bases[ADDR_TYPE_STACK], publish ? operand(p_code[last + 1]) : nullptr)) {
+		return false;
+	}
 	ArrayStorage::Step steps[ArrayStorage::MAX_STEPS];
 	for (int i = 0; i < size; i++) {
 		const int offset = 4 + 6 * i;
@@ -1412,7 +1444,7 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 			OPCODE(OPCODE_LEAF_RECURRENCE) {
 				CHECK_SPACE(8);
-				if (_try_leaf_recurrence(p_instance, variant_addresses, _code_ptr + ip, call_depth)) {
+				if (_may_skip_loop_temporaries(stack) && _try_leaf_recurrence(p_instance, variant_addresses, _code_ptr + ip, call_depth)) {
 					ip = _code_ptr[ip + 7];
 				} else {
 					ip += 8;
@@ -1426,7 +1458,7 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				GET_VARIANT_PTR(count, 0);
 				GET_VARIANT_PTR(targets, 1);
 				GET_VARIANT_PTR(source, 2);
-				if (count->get_type() == Variant::INT && publish_node_positions(*targets, *source, *VariantInternal::get_int(count))) {
+				if (_may_skip_loop_temporaries(stack, source) && count->get_type() == Variant::INT && publish_node_positions(*targets, *source, *VariantInternal::get_int(count))) {
 					ip = _code_ptr[ip + 4];
 				} else
 #endif
