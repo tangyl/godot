@@ -63,6 +63,16 @@ static _FORCE_INLINE_ Node3D *get_exact_node_3d(Object *p_object) {
 	return (!instance || instance->get_language() == GDScriptLanguage::get_singleton()) ? node : nullptr;
 }
 
+static _FORCE_INLINE_ bool can_publish_position(const Variant &p_target, bool p_grouped) {
+	Object *object = VariantInternalAccessor<Object *>::get(&p_target);
+	if (&object->get_gdtype() != &Node3D::get_gdtype_static()) {
+		return false;
+	}
+	Node3D *node = static_cast<Node3D *>(object);
+	return (!p_grouped || node->is_accessible_from_caller_thread()) && !node->get_script_instance() &&
+			!node->has_extension_instance() && node->is_inside_tree() && !node->is_local_transform_notification_enabled();
+}
+
 // Validate the complete batch before the first setter. All nodes must be
 // in the tree on the main thread, with no synchronous hooks that could
 // replace a later target, change the source, or reenter the script.
@@ -83,26 +93,37 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 		return false;
 	}
 	const Span<Variant> targets = actors.span();
-	// No callbacks or node dereferences during validation. The main-thread,
-	// in-tree and script guards still apply to every target before any write.
-	if (!ObjectDBBatch::validate_non_ref_objects(targets.ptr(), int(p_count))) {
-		return false;
-	}
-	// For in-tree nodes outside thread groups, access depends solely on
-	// the caller. Group ownership still has to be checked per target.
 	const bool grouped = Node::is_group_processing();
 	if (!grouped && !is_current_thread_safe_for_nodes()) {
 		return false;
 	}
-	const GDType *node_type = &Node3D::get_gdtype_static();
-	for (int64_t i = 0; i < p_count; i++) {
-		Object *object = VariantInternalAccessor<Object *>::get(&targets[i]);
-		if (&object->get_gdtype() != node_type || object->get_script_instance()) {
+
+	// Main thread only. Remember where a batch was rejected, never a
+	// live object or a successful check. Hash collisions and recycled array
+	// addresses can only change which current element gets checked first.
+	struct Rejection {
+		uintptr_t key = 0;
+		int index = -1;
+	};
+	static Rejection rejections[64];
+	const uintptr_t key = reinterpret_cast<uintptr_t>(actors.id());
+	Rejection &hint = rejections[(key >> 4) % 64];
+	if (hint.key == key && hint.index >= 0) {
+		const int i = hint.index;
+		if (i < p_count && (!ObjectDBBatch::validate_non_ref_objects(targets.ptr() + i, 1) || !can_publish_position(targets[i], grouped))) {
 			return false;
 		}
-		Node3D *node = static_cast<Node3D *>(object);
-		if (node->has_extension_instance() || (grouped && !node->is_accessible_from_caller_thread()) ||
-				!node->is_inside_tree() || node->is_local_transform_notification_enabled()) {
+		// The node recovered, was replaced or left this iteration range.
+		hint.index = -1;
+	}
+
+	// Always validate the complete batch before granting the fast path.
+	if (!ObjectDBBatch::validate_non_ref_objects(targets.ptr(), int(p_count))) {
+		return false;
+	}
+	for (int i = 0; i < p_count; i++) {
+		if (!can_publish_position(targets[i], grouped)) {
+			hint = { key, i };
 			return false;
 		}
 	}
