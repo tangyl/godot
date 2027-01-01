@@ -154,7 +154,8 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 				incr += 4;
 			} break;
 			case OPCODE_GET_PACKED_VECTOR3:
-			case OPCODE_SET_PACKED_VECTOR3: {
+			case OPCODE_SET_PACKED_VECTOR3:
+			case OPCODE_ADD_PACKED_VECTOR3: {
 				text += "packed Vector3 ";
 				if (opcode == OPCODE_GET_PACKED_VECTOR3) {
 					text += DADDR(3);
@@ -164,8 +165,8 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 				text += "[";
 				text += DADDR(2);
 				text += "]";
-				if (opcode == OPCODE_SET_PACKED_VECTOR3) {
-					text += " = ";
+				if (opcode != OPCODE_GET_PACKED_VECTOR3) {
+					text += (opcode == OPCODE_ADD_PACKED_VECTOR3 ? " += " : " = ");
 					text += DADDR(3);
 				}
 				incr += 4;

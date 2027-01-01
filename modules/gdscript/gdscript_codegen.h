@@ -104,6 +104,7 @@ public:
 	virtual void write_ternary_true_expr(const Address &p_expr) = 0;
 	virtual void write_ternary_false_expr(const Address &p_expr) = 0;
 	virtual void write_end_ternary() = 0;
+	virtual bool try_write_add_indexed(const Address &p_target, const Address &p_index, const Address &p_source) = 0;
 	virtual void write_set(const Address &p_target, const Address &p_index, const Address &p_source) = 0;
 	virtual void write_get(const Address &p_target, const Address &p_index, const Address &p_source) = 0;
 	virtual void write_set_named(const Address &p_target, const StringName &p_name, const Address &p_source) = 0;

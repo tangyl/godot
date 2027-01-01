@@ -1141,8 +1141,11 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 					}
 				}
 
-				// Perform operator if any.
-				if (assignment->operation != GDScriptParser::AssignmentNode::OP_NONE) {
+				// Evaluate the RHS and index exactly once, before the read-modify-write.
+				const bool added_in_place = !subscript->is_attribute && !assignment->use_conversion_assign &&
+						assignment->operation == GDScriptParser::AssignmentNode::OP_ADDITION &&
+						gen->try_write_add_indexed(prev_base, key, assigned);
+				if (!added_in_place && assignment->operation != GDScriptParser::AssignmentNode::OP_NONE) {
 					GDScriptCodeGenerator::Address op_result = codegen.add_temporary(_gdtype_from_datatype(assignment->type_constraint, codegen.script));
 					GDScriptCodeGenerator::Address value = codegen.add_temporary(_gdtype_from_datatype(subscript->type_constraint, codegen.script));
 					if (subscript->is_attribute) {
@@ -1161,7 +1164,7 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 				// Perform assignment.
 				if (subscript->is_attribute) {
 					gen->write_set_named(prev_base, name, assigned);
-				} else {
+				} else if (!added_in_place) {
 					gen->write_set(prev_base, key, assigned);
 				}
 				if (key.mode == GDScriptCodeGenerator::Address::TEMPORARY) {
