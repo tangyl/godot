@@ -1987,23 +1987,29 @@ void GDScriptInstance::notification(int p_notification, bool p_reversed) {
 		return;
 	}
 
-	//notification is not virtual, it gets called at ALL levels just like in C.
+	// A script deriving directly from a native class needs no hierarchy stack.
+	GDScript *single = script.ptr();
+	GDScript *const *scripts = &single;
+	int script_count = 1;
+	LocalVector<GDScript *> script_stack;
+	if (single->base.is_valid()) {
+		// Snapshot the hierarchy before invoking any user callbacks.
+		for (GDScript *sptr = single; sptr; sptr = sptr->base.ptr()) {
+			script_stack.push_back(sptr);
+		}
+		scripts = script_stack.ptr();
+		script_count = script_stack.size();
+	}
+
 	Variant value = p_notification;
 	const Variant *args[1] = { &value };
 	const StringName &notification_str = GDScriptLanguage::get_singleton()->strings._notification;
-
-	LocalVector<GDScript *> script_stack;
-	uint32_t script_count = 0;
-	for (GDScript *sptr = script.ptr(); sptr; sptr = sptr->base.ptr(), ++script_count) {
-		script_stack.push_back(sptr);
-	}
-
 	const int start = p_reversed ? 0 : script_count - 1;
 	const int end = p_reversed ? script_count : -1;
 	const int step = p_reversed ? 1 : -1;
 
 	for (int idx = start; idx != end; idx += step) {
-		GDScript *sc = script_stack[idx];
+		GDScript *sc = scripts[idx];
 		if (likely(sc->valid)) {
 			HashMap<StringName, GDScriptFunction *>::Iterator E = sc->member_functions.find(notification_str);
 			if (E) {
