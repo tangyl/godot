@@ -258,6 +258,8 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_OPERATOR_VALIDATED, \
 		&&OPCODE_ADD_VECTOR3, \
 		&&OPCODE_SCALE_VECTOR3, \
+		&&OPCODE_GET_PACKED_VECTOR3, \
+		&&OPCODE_SET_PACKED_VECTOR3, \
 		&&OPCODE_TYPE_TEST_BUILTIN, \
 		&&OPCODE_TYPE_TEST_ARRAY, \
 		&&OPCODE_TYPE_TEST_DICTIONARY, \
@@ -912,6 +914,49 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				GET_VARIANT_PTR(dst, 2);
 
 				*VariantInternal::get_vector3(dst) = *VariantInternal::get_vector3(a) * *VariantInternal::get_float(b);
+				ip += 4;
+			}
+			DISPATCH_OPCODE;
+
+			// Release-only specializations of the validated indexed handlers.
+			// Out-of-range reads leave the destination untouched, as in Variant.
+			OPCODE(OPCODE_GET_PACKED_VECTOR3) {
+				CHECK_SPACE(4);
+				GET_VARIANT_PTR(src, 0);
+				GET_VARIANT_PTR(index, 1);
+				GET_VARIANT_PTR(dst, 2);
+
+				const PackedVector3Array &array = *VariantInternal::get_vector3_array(src);
+				const int64_t size = array.size();
+				int64_t offset = *VariantInternal::get_int(index);
+				if (offset < 0) {
+					offset += size;
+				}
+				if (likely(offset >= 0 && offset < size)) {
+					const Vector3 element = array.ptr()[offset];
+					VariantTypeAdjust<Vector3>::adjust(dst);
+					*VariantInternal::get_vector3(dst) = element;
+				}
+				ip += 4;
+			}
+			DISPATCH_OPCODE;
+
+			OPCODE(OPCODE_SET_PACKED_VECTOR3) {
+				CHECK_SPACE(4);
+				GET_VARIANT_PTR(dst, 0);
+				GET_VARIANT_PTR(index, 1);
+				GET_VARIANT_PTR(value, 2);
+
+				PackedVector3Array &array = *VariantInternal::get_vector3_array(dst);
+				const int64_t size = array.size();
+				int64_t offset = *VariantInternal::get_int(index);
+				if (offset < 0) {
+					offset += size;
+				}
+				if (likely(offset >= 0 && offset < size)) {
+					// Request writable storage only after validating the index.
+					array.ptrw()[offset] = *VariantInternal::get_vector3(value);
+				}
 				ip += 4;
 			}
 			DISPATCH_OPCODE;
