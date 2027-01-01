@@ -302,6 +302,7 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_OPERATOR_VALIDATED, \
 		&&OPCODE_ADD_VECTOR3, \
 		&&OPCODE_SCALE_VECTOR3, \
+		&&OPCODE_ADD_SCALED_VECTOR3, \
 		&&OPCODE_GET_PACKED_VECTOR3, \
 		&&OPCODE_SET_PACKED_VECTOR3, \
 		&&OPCODE_ADD_PACKED_VECTOR3, \
@@ -959,6 +960,19 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				GET_VARIANT_PTR(dst, 2);
 
 				*VariantInternal::get_vector3(dst) = *VariantInternal::get_vector3(a) * *VariantInternal::get_float(b);
+				ip += 4;
+			}
+			DISPATCH_OPCODE;
+
+			OPCODE(OPCODE_ADD_SCALED_VECTOR3) {
+				CHECK_SPACE(4);
+				GET_VARIANT_PTR(dst, 0);
+				GET_VARIANT_PTR(vector, 1);
+				GET_VARIANT_PTR(scale, 2);
+
+				// Form the rounded product before modifying a possibly aliased destination.
+				const Vector3 scaled = *VariantInternal::get_vector3(vector) * *VariantInternal::get_float(scale);
+				*VariantInternal::get_vector3(dst) += scaled;
 				ip += 4;
 			}
 			DISPATCH_OPCODE;
