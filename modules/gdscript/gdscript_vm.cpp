@@ -65,7 +65,7 @@ static _FORCE_INLINE_ Node3D *get_exact_node_3d(Object *p_object) {
 // Validate the complete batch before the first setter. All nodes must be
 // in the tree on the main thread, with no synchronous hooks that could
 // replace a later target, change the source, or reenter the script.
-static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_source, int64_t p_count) {
+static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_source, int64_t p_count, const ArrayStorage::Step *p_steps = nullptr, int p_size = 0) {
 	if (p_count <= 0) {
 		return true;
 	}
@@ -104,6 +104,17 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 				!node->is_inside_tree() || node->is_local_transform_notification_enabled()) {
 			return false;
 		}
+	}
+	if (p_steps) {
+		// The whole target list is safe before the first arithmetic write.
+		// try_program also checks every operand before committing any step.
+		if (!ArrayStorage::try_program(p_steps, p_size, p_count)) {
+			return false;
+		}
+		// A writable buffer may have detached. The program never changes
+		// length or representation, and cannot run script. Never replay it.
+		positions = ArrayStorage::borrow_vector3_data(p_source, p_count);
+		DEV_ASSERT(positions);
 	}
 	// Preserve ordering and duplicates, propagation to children, the
 	// deferred transform notification list and interpolation bookkeeping.
@@ -982,7 +993,9 @@ _NO_INLINE_ bool GDScriptFunction::_try_array_program(GDScriptInstance *p_instan
 		return &p_bases[(p_address & ADDR_TYPE_MASK) >> ADDR_BITS][p_address & ADDR_MASK];
 	};
 	const Variant *count = operand(p_code[1]);
-	const int size = p_code[2];
+	const int last = 4 + 6 * (p_code[2] - 1);
+	const bool publish = p_code[last + 3] == ARRAY_PUBLISH_POSITION;
+	const int size = p_code[2] - int(publish);
 	ArrayStorage::Step steps[ArrayStorage::MAX_STEPS];
 	for (int i = 0; i < size; i++) {
 		const int offset = 4 + 6 * i;
@@ -1003,7 +1016,18 @@ _NO_INLINE_ bool GDScriptFunction::_try_array_program(GDScriptInstance *p_instan
 			return false;
 		}
 	}
-	return count->get_type() == Variant::INT && ArrayStorage::try_program(steps, size, *VariantInternal::get_int(count));
+	if (count->get_type() != Variant::INT) {
+		return false;
+	}
+	const int64_t iterations = *VariantInternal::get_int(count);
+	if (publish) {
+#if defined(GDSCRIPT_DIRECT_LEAF) && !defined(_3D_DISABLED)
+		return publish_node_positions(*operand(p_code[last]), *operand(p_code[last + 1]), iterations, steps, size);
+#else
+		return false;
+#endif
+	}
+	return ArrayStorage::try_program(steps, size, iterations);
 }
 
 // Initialize a new stack slot without dispatching through Variant::reference.
