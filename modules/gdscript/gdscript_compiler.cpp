@@ -665,6 +665,48 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 		}
 		return resolve(p_expr);
 	};
+#ifndef _3D_DISABLED
+	// Both forms call the native setter on the exact, unscripted Node3D
+	// targets accepted by the VM. On a miss the original method call or
+	// property assignment must execute with its own dispatch semantics.
+	if (p_for->loop->statements.size() == 1) {
+		const Node *statement = p_for->loop->statements[0];
+		const Expr *receiver = nullptr;
+		const Expr *value = nullptr;
+		if (statement->type == Node::CALL) {
+			const auto *call = static_cast<const GDScriptParser::CallNode *>(statement);
+			if (!call->is_super && !call->is_static && call->get_callee_type() == Node::SUBSCRIPT &&
+					call->function_name == SNAME("set_position") && call->arguments.size() == 1) {
+				const auto *method = static_cast<const GDScriptParser::SubscriptNode *>(call->callee);
+				if (method->is_attribute && method->attribute->name == call->function_name) {
+					receiver = method->base;
+					value = call->arguments[0];
+				}
+			}
+		} else if (statement->type == Node::ASSIGNMENT) {
+			const auto *assign = static_cast<const Assignment *>(statement);
+			if (!assign->use_conversion_assign && assign->operation == Assignment::OP_NONE && assign->assignee->type == Node::SUBSCRIPT) {
+				const auto *property = static_cast<const GDScriptParser::SubscriptNode *>(assign->assignee);
+				if (property->is_attribute && property->attribute->name == SNAME("position")) {
+					receiver = property->base;
+					value = assign->assigned_value;
+				}
+			}
+		}
+		if (receiver) {
+			const Address targets = indexed(receiver);
+			const Address source = indexed(value);
+			if (targets.type.kind == GDScriptDataType::BUILTIN && targets.type.builtin_type == Variant::ARRAY &&
+					targets.type.has_container_element_type(0) && element(source) == Variant::VECTOR3) {
+				const GDScriptDataType type = targets.type.get_container_element_type(0);
+				if (type.kind == GDScriptDataType::NATIVE && type.native_type == SNAME("Node3D")) {
+					return codegen.generator->write_position_loop(p_range, targets, source);
+				}
+			}
+			return -1;
+		}
+	}
+#endif
 	LocalVector<GDScriptCodeGenerator::ArrayStep> steps;
 	for (const auto *statement : p_for->loop->statements) {
 		if (statement->type != Node::ASSIGNMENT) {
@@ -674,25 +716,6 @@ int GDScriptCompiler::_try_array_loop(CodeGen &codegen, const GDScriptParser::Fo
 		if (assign->use_conversion_assign) {
 			return -1;
 		}
-#ifndef _3D_DISABLED
-		// Only a standalone actors[i].position = positions[i] may call out
-		// to the scene layer. Never reorder a setter with array arithmetic.
-		if (p_for->loop->statements.size() == 1 && assign->operation == Assignment::OP_NONE && assign->assignee->type == Node::SUBSCRIPT) {
-			const auto *property = static_cast<const GDScriptParser::SubscriptNode *>(assign->assignee);
-			if (property->is_attribute && property->attribute->name == SNAME("position")) {
-				const Address targets = indexed(property->base);
-				const Address source = indexed(assign->assigned_value);
-				if (targets.type.kind == GDScriptDataType::BUILTIN && targets.type.builtin_type == Variant::ARRAY &&
-						targets.type.has_container_element_type(0) && element(source) == Variant::VECTOR3) {
-					const GDScriptDataType type = targets.type.get_container_element_type(0);
-					if (type.kind == GDScriptDataType::NATIVE && type.native_type == SNAME("Node3D")) {
-						return codegen.generator->write_position_loop(p_range, targets, source);
-					}
-				}
-				return -1;
-			}
-		}
-#endif
 		const Expr *rhs = assign->assigned_value;
 		Address dst = indexed(assign->assignee);
 		Address src;
