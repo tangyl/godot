@@ -270,6 +270,7 @@ struct GDScriptCompiler::UnboxedArithmeticBuilder {
 
 	CodeGen &codegen;
 	const StringName iterator;
+	HashMap<StringName, int> leaf_values;
 	LocalVector<Slot> slots;
 	LocalVector<int> body;
 
@@ -301,6 +302,15 @@ struct GDScriptCompiler::UnboxedArithmeticBuilder {
 			return -1;
 		}
 		const Identifier *id = static_cast<const Identifier *>(p_expr);
+		if (iterator == StringName()) {
+			// Leaf definitions are versioned. A new assignment never overwrites
+			// an earlier value, including one shared by a local copy.
+			if (id->source != Identifier::LOCAL_VARIABLE && id->source != Identifier::FUNCTION_PARAMETER) {
+				return -1;
+			}
+			const int *slot = leaf_values.getptr(id->name);
+			return slot ? *slot : -1;
+		}
 		if (id->name == iterator) {
 			return !p_write && id->source == Identifier::LOCAL_ITERATOR ? 0 : -1;
 		}
@@ -411,15 +421,15 @@ struct GDScriptCompiler::UnboxedArithmeticBuilder {
 
 	// Leaf format: result register, constant count, one exact type per
 	// parameter, [register, pool index] for constants, then arithmetic ops.
-	Vector<int> build_leaf(const GDScriptParser::FunctionNode *p_func, const GDScriptDataType &p_return) {
+	Vector<int> build_leaf(GDScriptCompiler &p_compiler, const GDScriptParser::FunctionNode *p_func, const GDScriptDataType &p_return) {
 		if (p_return.kind != GDScriptDataType::BUILTIN || (p_return.builtin_type != Variant::INT && p_return.builtin_type != Variant::FLOAT && p_return.builtin_type != Variant::VECTOR3)) {
 			return {};
 		}
 		const auto &statements = p_func->body->statements;
-		if (statements.size() != 1 || statements[0]->type != GDScriptParser::Node::RETURN) {
+		if (statements.is_empty() || statements[statements.size() - 1]->type != GDScriptParser::Node::RETURN) {
 			return {};
 		}
-		const auto *ret = static_cast<const GDScriptParser::ReturnNode *>(statements[0]);
+		const auto *ret = static_cast<const GDScriptParser::ReturnNode *>(statements[statements.size() - 1]);
 		if (!ret->return_value || ret->void_return || ret->use_conversion) {
 			return {};
 		}
@@ -434,7 +444,42 @@ struct GDScriptCompiler::UnboxedArithmeticBuilder {
 			if (slot < 0) {
 				return {};
 			}
-			slots[slot].address = *addr;
+			leaf_values.insert(param->identifier->name, slot);
+		}
+		for (uint32_t i = 0; i + 1 < statements.size(); i++) {
+			const auto *statement = statements[i];
+			if (statement->type == GDScriptParser::Node::VARIABLE) {
+				const auto *local = static_cast<const GDScriptParser::VariableNode *>(statement);
+				if (!local->initializer || local->use_conversion_assign) {
+					return {};
+				}
+				const GDScriptDataType type = p_compiler._gdtype_from_datatype(local->type_constraint, codegen.script);
+				const int value = expression(local->initializer);
+				if (value < 0 || type.kind != GDScriptDataType::BUILTIN || slots[value].type != type.builtin_type) {
+					return {};
+				}
+				leaf_values.insert(local->identifier->name, value);
+			} else if (statement->type == GDScriptParser::Node::ASSIGNMENT) {
+				const auto *assignment = static_cast<const Assignment *>(statement);
+				if (assignment->assignee->type != GDScriptParser::Node::IDENTIFIER || assignment->use_conversion_assign) {
+					return {};
+				}
+				const int old = bind(assignment->assignee, true);
+				if (old < 0) {
+					return {};
+				}
+				int value = expression(assignment->assigned_value);
+				if (assignment->operation != Assignment::OP_NONE) {
+					value = emit(assignment->variant_op, old, value, -1);
+				}
+				if (value < 0 || slots[value].type != slots[old].type) {
+					return {};
+				}
+				const auto *id = static_cast<const Identifier *>(assignment->assignee);
+				leaf_values.insert(id->name, value);
+			} else {
+				return {};
+			}
 		}
 		const int result = expression(ret->return_value);
 		if (result < 0 || body.is_empty() || slots[result].type != p_return.builtin_type) {
@@ -2852,9 +2897,9 @@ GDScriptFunction *GDScriptCompiler::_parse_function(Error &r_error, GDScript *p_
 	GDScriptLanguage *language = GDScriptLanguage::get_singleton();
 	if (p_func && !p_for_lambda && !is_initializer && !is_abstract && !p_func->is_coroutine && !p_func->is_vararg() &&
 			!optional_parameters && !language->should_track_call_stack() && !language->should_track_locals() &&
-			p_func->body->statements.size() == 1 && p_func->parameters.size() < GDScriptFunction::UnboxedLoop::MAX_SLOTS) {
+			p_func->body->statements.size() <= GDScriptFunction::UnboxedLoop::MAX_OPS && p_func->parameters.size() < GDScriptFunction::UnboxedLoop::MAX_SLOTS) {
 		UnboxedArithmeticBuilder builder(codegen, StringName());
-		leaf = builder.build_leaf(p_func, return_type);
+		leaf = builder.build_leaf(*this, p_func, return_type);
 	}
 #endif
 
