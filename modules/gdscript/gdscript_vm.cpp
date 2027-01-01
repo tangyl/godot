@@ -76,7 +76,7 @@ static _FORCE_INLINE_ bool can_publish_position(const Variant &p_target, bool p_
 // Validate every node in the native prefix before writing. They must be
 // in the tree on the main thread, with no synchronous hooks that could
 // replace a later target, change the source, or reenter the script.
-static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_source, int64_t p_count, int p_begin_op, int &r_prefix, const ArrayStorage::Step *p_steps = nullptr, int p_size = 0) {
+static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_source, int64_t p_count, int &r_prefix, const ArrayStorage::Step *p_steps = nullptr, int p_size = 0) {
 	if (p_count <= 0) {
 		return true;
 	}
@@ -133,8 +133,7 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 	}
 	// Only the compiler's zero-based, unit-stride loops can resume. Never
 	// touch the rejected element or any later element before its VM turn.
-	if (!limit || (limit < p_count && p_begin_op != GDScriptFunction::OPCODE_ITERATE_BEGIN_INT &&
-			p_begin_op != GDScriptFunction::OPCODE_ITERATE_BEGIN_RANGE)) {
+	if (!limit) {
 		return false;
 	}
 	if (p_steps) {
@@ -977,6 +976,25 @@ _NO_INLINE_ bool GDScriptFunction::_try_leaf_recurrence(GDScriptInstance *p_inst
 	return false;
 }
 
+// Counter and iterator are locals, not pooled temporaries. A prior loop
+// in the same frame can leave the last reference to a user object in one
+// of them. Let the real loop header release it before doing any batch work.
+// The compiler emits these guards only for "for i in n" and "range(n)".
+static _FORCE_INLINE_ bool can_skip_loop_header(const Variant *p_stack, const int *p_begin) {
+	const bool range = p_begin[0] == GDScriptFunction::OPCODE_ITERATE_BEGIN_RANGE;
+	if (!range && p_begin[0] != GDScriptFunction::OPCODE_ITERATE_BEGIN_INT) {
+		return false;
+	}
+	auto trivial_slot = [p_stack](int p_address) {
+		if ((p_address & GDScriptFunction::ADDR_TYPE_MASK) != 0) {
+			return false;
+		}
+		const Variant::Type type = p_stack[p_address].get_type();
+		return type == Variant::NIL || type == Variant::INT;
+	};
+	return trivial_slot(p_begin[1]) && trivial_slot(p_begin[range ? 5 : 3]);
+}
+
 // Skipping the body also skips writes to its temporary slots. Overwriting
 // a retained reference there could run user code before the first node write.
 // Inspect the live frame so that branches and loop back edges are covered.
@@ -1016,7 +1034,8 @@ _NO_INLINE_ bool GDScriptFunction::_try_array_program(GDScriptInstance *p_instan
 	const int last = 4 + 6 * (p_code[2] - 1);
 	const bool publish = p_code[last + 3] == ARRAY_PUBLISH_POSITION;
 	const int size = p_code[2] - int(publish);
-	if (!_may_skip_loop_temporaries(p_bases[ADDR_TYPE_STACK], publish ? operand(p_code[last + 1]) : nullptr)) {
+	if (!can_skip_loop_header(p_bases[ADDR_TYPE_STACK], p_code + last + 6) ||
+			!_may_skip_loop_temporaries(p_bases[ADDR_TYPE_STACK], publish ? operand(p_code[last + 1]) : nullptr)) {
 		return false;
 	}
 	ArrayStorage::Step steps[ArrayStorage::MAX_STEPS];
@@ -1045,7 +1064,7 @@ _NO_INLINE_ bool GDScriptFunction::_try_array_program(GDScriptInstance *p_instan
 	const int64_t iterations = *VariantInternal::get_int(count);
 	if (publish) {
 #if defined(GDSCRIPT_DIRECT_LEAF) && !defined(_3D_DISABLED)
-		return publish_node_positions(*operand(p_code[last]), *operand(p_code[last + 1]), iterations, p_code[last + 6], r_prefix, steps, size);
+		return publish_node_positions(*operand(p_code[last]), *operand(p_code[last + 1]), iterations, r_prefix, steps, size);
 #else
 		return false;
 #endif
@@ -1498,7 +1517,8 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 			OPCODE(OPCODE_LEAF_RECURRENCE) {
 				CHECK_SPACE(8);
-				if (_may_skip_loop_temporaries(stack) && _try_leaf_recurrence(p_instance, variant_addresses, _code_ptr + ip, call_depth)) {
+				if (can_skip_loop_header(stack, _code_ptr + ip + 8) && _may_skip_loop_temporaries(stack) &&
+						_try_leaf_recurrence(p_instance, variant_addresses, _code_ptr + ip, call_depth)) {
 					ip = _code_ptr[ip + 7];
 				} else {
 					ip += 8;
@@ -1513,8 +1533,9 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				GET_VARIANT_PTR(targets, 1);
 				GET_VARIANT_PTR(source, 2);
 				int prefix = 0;
-				if (_may_skip_loop_temporaries(stack, source) && count->get_type() == Variant::INT &&
-						publish_node_positions(*targets, *source, *VariantInternal::get_int(count), _code_ptr[ip + 5], prefix)) {
+				if (can_skip_loop_header(stack, _code_ptr + ip + 5) && _may_skip_loop_temporaries(stack, source) &&
+						count->get_type() == Variant::INT &&
+						publish_node_positions(*targets, *source, *VariantInternal::get_int(count), prefix)) {
 					ip = _code_ptr[ip + 4];
 				} else {
 					ip += 5;
