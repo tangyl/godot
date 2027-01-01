@@ -160,7 +160,7 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 				text += " exit=";
 				text += itos(_code_ptr[ip + 3]);
 				for (int j = 0; j < steps; j++) {
-					const int offset = 4 + j * 5;
+					const int offset = 4 + j * 6;
 					text += " op=";
 					text += itos(_code_ptr[ip + offset + 3]);
 					text += " dst=";
@@ -169,8 +169,12 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 					text += DADDR(offset + 1);
 					text += " scale=";
 					text += DADDR(offset + 2);
+					if (_code_ptr[ip + offset + 5] >= 0) {
+						text += " self.";
+						text += String(_global_names_ptr[_code_ptr[ip + offset + 5]]);
+					}
 				}
-				incr += 4 + 5 * steps;
+				incr += 4 + 6 * steps;
 			} break;
 			case OPCODE_UNBOXED_LOOP: {
 				const int bindings = _code_ptr[ip + 2];

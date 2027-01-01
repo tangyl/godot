@@ -71,6 +71,7 @@ public:
 		Address scale;
 		int op;
 		int element;
+		int method;
 	};
 
 	struct LoopBinding {

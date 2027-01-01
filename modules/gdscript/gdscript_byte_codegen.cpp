@@ -813,6 +813,7 @@ int GDScriptByteCodeGenerator::write_array_loop(bool p_range, const LocalVector<
 		append(step.scale);
 		append(step.op);
 		append(step.element);
+		append(step.method);
 	}
 	return exit_jump;
 }
