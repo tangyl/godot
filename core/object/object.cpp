@@ -1074,6 +1074,8 @@ void Object::set_script(const Variant &p_script) {
 		}
 	}
 
+	// Instance creation can reenter and repopulate the cache.
+	ObjectDBBatch::PositionEligibility::invalidate(get_instance_id());
 	notify_property_list_changed(); //scripts may add variables, so refresh is desired
 	emit_signal(CoreStringName(script_changed));
 }
@@ -1086,6 +1088,7 @@ void Object::set_script_instance(ScriptInstance *p_instance) {
 	memdelete(script_instance);
 
 	script_instance = p_instance;
+	ObjectDBBatch::PositionEligibility::invalidate(get_instance_id());
 }
 
 Variant Object::get_script() const {
@@ -1406,6 +1409,7 @@ Error Object::emit_signalp(const StringName &p_name, const Variant **p_args, int
 
 void Object::_reset_gdtype() const {
 	if (_extension) {
+		ObjectDBBatch::PositionEligibility::invalidate(get_instance_id());
 		// Set to extension's type.
 		_gdtype_ptr = _extension->gdtype;
 	} else {
@@ -2569,6 +2573,9 @@ ObjectID ObjectDB::add_instance(Object *p_object) {
 
 void ObjectDB::remove_instance(Object *p_object) {
 	uint64_t t = p_object->get_instance_id();
+	if (!(t & OBJECTDB_REFERENCE_BIT)) {
+		ObjectDBBatch::PositionEligibility::invalidate(t);
+	}
 	uint32_t slot = t & OBJECTDB_SLOT_MAX_COUNT_MASK; //slot is always valid on valid object
 
 	spin_lock.lock();

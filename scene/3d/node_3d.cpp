@@ -34,6 +34,7 @@
 #include "core/math/transform_interpolator.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
+#include "core/object/object_db_batch.h"
 #include "scene/3d/visual_instance_3d.h"
 #include "scene/main/scene_tree.h"
 #include "scene/main/viewport.h"
@@ -1316,6 +1317,9 @@ bool Node3D::is_transform_notification_enabled() const {
 void Node3D::set_notify_local_transform(bool p_enabled) {
 	ERR_THREAD_GUARD;
 	data.notify_local_transform = p_enabled;
+	if (p_enabled) {
+		ObjectDBBatch::PositionEligibility::invalidate(get_instance_id());
+	}
 }
 
 bool Node3D::is_local_transform_notification_enabled() const {

@@ -44,6 +44,7 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, Engine);
 #include "core/io/resource_loader.h"
 #include "core/object/class_db.h"
 #include "core/object/message_queue.h"
+#include "core/object/object_db_batch.h"
 #include "core/object/script_language.h"
 #include "core/string/print_string.h"
 #include "scene/animation/tween.h"
@@ -453,6 +454,8 @@ void Node::_propagate_exit_tree() {
 
 	data.ready_notified = false;
 	data.tree = nullptr;
+	// Exit callbacks can still use the node while it is in the tree.
+	ObjectDBBatch::PositionEligibility::invalidate(get_instance_id());
 	data.depth = -1;
 }
 
