@@ -729,14 +729,16 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 			} break;
 			case OPCODE_CALL:
 			case OPCODE_CALL_RETURN:
+			case OPCODE_CALL_SELF_LEAF:
 			case OPCODE_CALL_ASYNC: {
-				bool ret = (_code_ptr[ip]) == OPCODE_CALL_RETURN;
+				bool leaf = _code_ptr[ip] == OPCODE_CALL_SELF_LEAF;
+				bool ret = leaf || _code_ptr[ip] == OPCODE_CALL_RETURN;
 				bool async = (_code_ptr[ip]) == OPCODE_CALL_ASYNC;
 
 				int instr_var_args = _code_ptr[++ip];
 
 				if (ret) {
-					text += "call-ret ";
+					text += leaf ? "call-self-leaf " : "call-ret ";
 				} else if (async) {
 					text += "call-async ";
 				} else {

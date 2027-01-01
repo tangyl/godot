@@ -220,6 +220,7 @@ public:
 		OPCODE_CONSTRUCT_TYPED_DICTIONARY,
 		OPCODE_CALL,
 		OPCODE_CALL_RETURN,
+		OPCODE_CALL_SELF_LEAF,
 		OPCODE_CALL_ASYNC,
 		OPCODE_CALL_UTILITY,
 		OPCODE_CALL_UTILITY_VALIDATED,
@@ -398,9 +399,6 @@ private:
 	// Optional arithmetic leaf program. Keep normal bytecode for conversion,
 	// introspection and any call whose arguments do not match exactly.
 	Vector<int> unboxed_leaf;
-	// A negative filter, never a cached target. Collisions only cause an
-	// extra lookup, since the VM still checks the receiver and callee.
-	uint64_t leaf_name_mask = 0;
 	bool _try_call_unboxed(Object *p_ref_owner, const Variant **p_args, Variant &r_result) const;
 	Vector<int> default_arguments;
 	Vector<Variant> constants;
