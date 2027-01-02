@@ -1377,6 +1377,11 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 					return false; // Preserve conversion and error handling.
 				}
 				copy_validated_result(&instance->members[slot], p_value);
+			} else if (p_value->get_type() == Variant::NIL && (type == Variant::INT || type == Variant::FLOAT)) {
+				// An empty result cannot release the receiver or invoke a
+				// script. Initialize its scalar tag before copying the payload.
+				VariantInternal::set_type(*p_value, type);
+				copy_validated_result(p_value, &field);
 			} else if (p_value->get_type() == type) {
 				copy_validated_result(p_value, &field);
 			} else {
