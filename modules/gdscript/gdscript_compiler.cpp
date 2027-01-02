@@ -1674,6 +1674,32 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 					}
 				} break;
 				default: {
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+					// Two projected scalar reads have no intervening user code.
+					// Read their pinned slots directly, but retain the original
+					// result type and the reference pool's allocation order.
+					using Address = GDScriptCodeGenerator::Address;
+					if (binary->left_operand->type == GDScriptParser::Node::SUBSCRIPT && binary->right_operand->type == GDScriptParser::Node::SUBSCRIPT &&
+							(binary->variant_op == Variant::OP_ADD || binary->variant_op == Variant::OP_SUBTRACT || binary->variant_op == Variant::OP_MULTIPLY)) {
+						const Address *left = codegen.scalar_accesses.getptr(static_cast<const GDScriptParser::SubscriptNode *>(binary->left_operand));
+						const Address *right = codegen.scalar_accesses.getptr(static_cast<const GDScriptParser::SubscriptNode *>(binary->right_operand));
+						if (left && right && left->type.kind == GDScriptDataType::BUILTIN && right->type.kind == GDScriptDataType::BUILTIN &&
+								left->type.builtin_type == right->type.builtin_type && (left->type.builtin_type == Variant::INT || left->type.builtin_type == Variant::FLOAT) &&
+								_gdtype_from_datatype(binary->left_operand->type_constraint, codegen.script).kind == GDScriptDataType::VARIANT &&
+								_gdtype_from_datatype(binary->right_operand->type_constraint, codegen.script).kind == GDScriptDataType::VARIANT) {
+							// A skipped cleanup on a different path may leave a live
+							// reference. Release it where the copy would overwrite it.
+							gen->write_assign_null(codegen.add_temporary());
+							gen->write_assign_null(codegen.add_temporary());
+							// Keep the subscripts dynamic. A failed conversion can
+							// leave a value with a different runtime type.
+							gen->write_binary_operator(result, binary->variant_op, Address(Address::TEMPORARY, left->address), Address(Address::TEMPORARY, right->address));
+							gen->pop_temporary();
+							gen->pop_temporary();
+							break;
+						}
+					}
+#endif
 					GDScriptCodeGenerator::Address left_operand = _parse_expression(codegen, r_error, binary->left_operand);
 					GDScriptCodeGenerator::Address right_operand = _parse_expression(codegen, r_error, binary->right_operand);
 
