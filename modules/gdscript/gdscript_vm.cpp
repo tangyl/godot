@@ -1412,14 +1412,43 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 			if (!instance) {
 				return 0;
 			}
-			const int left = lookup(instance, p_names[p_code[3]]);
-			const int right = lookup(instance, p_names[next[3]]);
-			if (left < 0 || right < 0 || instance->members[left].get_type() != Variant::INT || instance->members[right].get_type() != Variant::INT) {
+			// Cache only successful resolutions. Two names and the generation
+			// identify the layout even if a call site or script is recycled.
+			struct FieldPair {
+				uint64_t generation;
+				const void *first_name;
+				const void *second_name;
+				int left;
+				int right;
+			};
+			static thread_local FieldPair pairs[32] = {};
+			const uint64_t generation = instance->script->lookup_generation;
+			const StringName &left_name = p_names[p_code[3]];
+			const StringName &right_name = p_names[next[3]];
+			const void *left_key = left_name.data_unique_pointer();
+			const void *right_key = right_name.data_unique_pointer();
+			FieldPair &pair = pairs[((uintptr_t(p_code) / sizeof(int)) ^ generation) & 31];
+			if (unlikely(pair.generation != generation || pair.first_name != left_key || pair.second_name != right_key)) {
+				const int left = lookup(instance, left_name);
+				const int right = lookup(instance, right_name);
+				if (left < 0 || right < 0 || instance->members[left].get_type() != Variant::INT || instance->members[right].get_type() != Variant::INT) {
+					return 0;
+				}
+				pair = { generation, left_key, right_key, left, right };
+			}
+			// The live slot count and untyped values may still differ.
+			const uint64_t count = instance->members.size();
+			if (unlikely(uint64_t(pair.left) >= count || uint64_t(pair.right) >= count)) {
 				return 0;
 			}
-			const uint64_t value = *VariantInternal::get_int(&instance->members[left]);
+			const Variant &left = instance->members[pair.left];
+			const Variant &right = instance->members[pair.right];
+			if (left.get_type() != Variant::INT || right.get_type() != Variant::INT) {
+				return 0;
+			}
+			const uint64_t value = *VariantInternal::get_int(&left);
 			*VariantInternal::get_int(&a) = int64_t(value + delta);
-			*VariantInternal::get_int(&b) = *VariantInternal::get_int(&instance->members[right]);
+			*VariantInternal::get_int(&b) = *VariantInternal::get_int(&right);
 			return int(next - p_code) + 10;
 		}
 
