@@ -742,16 +742,16 @@ void (*type_init_function_table[])(Variant *) = {
 #ifdef GDSCRIPT_DIRECT_LEAF
 // Only these exact engine classes use the ordinary Object::callp path.
 // Native subclasses, extension instances and RefCounted owners keep dispatch.
-static _FORCE_INLINE_ bool can_call_leaf_directly(Object *p_owner) {
-	if (!p_owner) {
-		return false;
-	}
-	const GDType *type = &p_owner->get_gdtype();
-	return type == &Node::get_gdtype_static() || type == &Node2D::get_gdtype_static() ||
+static _FORCE_INLINE_ bool can_call_leaf_of_type(const GDType *p_type) {
+	return p_type == &Node::get_gdtype_static() || p_type == &Node2D::get_gdtype_static() ||
 #ifndef _3D_DISABLED
-			type == &Node3D::get_gdtype_static() ||
+			p_type == &Node3D::get_gdtype_static() ||
 #endif
-			type == &SceneTree::get_gdtype_static();
+			p_type == &SceneTree::get_gdtype_static();
+}
+
+static _FORCE_INLINE_ bool can_call_leaf_directly(Object *p_owner) {
+	return p_owner && can_call_leaf_of_type(&p_owner->get_gdtype());
 }
 #endif
 
@@ -3325,13 +3325,13 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 					ScriptInstance *si = owner ? owner->get_script_instance() : nullptr;
 					// Do not ask an extension for its language or rely on it
 					// to prove the concrete type. A query can run extension code.
-					if (si && typeid(*si) == typeid(GDScriptInstance) &&
-							(owner->is_ref_counted() ? &owner->get_gdtype() == &RefCounted::get_gdtype_static() : can_call_leaf_directly(owner))) {
+					if (si && typeid(*si) == typeid(GDScriptInstance)) {
+						const GDType *native_type = &owner->get_gdtype();
 						GDScriptInstance *instance = static_cast<GDScriptInstance *>(si);
 						GDScript *script = instance->script.ptr();
 						if (script && script->valid && script->lookup_generation) {
 							struct CallSite {
-								const int *site;
+								const GDType *native_type;
 								const void *method;
 								uint64_t generation;
 								GDScriptFunction *target;
@@ -3342,13 +3342,16 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 							const uint64_t generation = script->lookup_generation;
 							CallSite &entry = sites[((uintptr_t(site) / sizeof(int)) ^ generation) & 63];
 							const void *key = methodname->data_unique_pointer();
-							if (unlikely(entry.site != site || entry.generation != generation || entry.method != key)) {
+							// Resolution depends on the live native class, script generation
+							// and method. The bytecode site only selects a cache slot.
+							if (unlikely(entry.native_type != native_type || entry.generation != generation || entry.method != key)) {
+								const bool eligible = owner->is_ref_counted() ? native_type == &RefCounted::get_gdtype_static() : can_call_leaf_of_type(native_type);
 								// free precedes script dispatch. _ready runs implicit
 								// initializers. Inherited methods depend on other generations.
-								GDScriptFunction *const *found = (*methodname == CoreStringName(free_) || *methodname == SceneStringName(_ready))
+								GDScriptFunction *const *found = (!eligible || *methodname == CoreStringName(free_) || *methodname == SceneStringName(_ready))
 										? nullptr
 										: script->member_functions.getptr(*methodname);
-								entry = { site, key, generation, found ? *found : nullptr };
+								entry = { eligible ? native_type : nullptr, key, generation, found ? *found : nullptr };
 							}
 							if (entry.target) {
 								// Preserve argument validation, default arguments and
