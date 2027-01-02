@@ -744,7 +744,9 @@ static _FORCE_INLINE_ bool can_call_leaf_directly(Object *p_owner) {
 // Inline the typed expression in the caller's opcode handler. No arithmetic
 // register file or second interpreter is needed. Read every operand before
 // touching the result, which may alias an argument.
-_FORCE_INLINE_ bool GDScriptFunction::_try_inline_leaf(Variant **p_args, Variant &r_result) const {
+// Keep this shared arithmetic evaluator out of the dispatch loop. Forcing
+// both copies into call() also changes code generation for unrelated opcodes.
+_NO_INLINE_ bool GDScriptFunction::_try_inline_leaf(Variant **p_args, Variant &r_result) const {
 	const int *types = unboxed_leaf.ptr() + 2;
 	const Variant *a = p_args[0];
 	const Variant *b = p_args[1];
