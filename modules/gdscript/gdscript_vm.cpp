@@ -2615,7 +2615,9 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				CHECK_SPACE(2);
 				GET_VARIANT_PTR(dst, 0);
 
-				*dst = Variant();
+				// Release any previous value in place. Constructing and moving
+				// a nil Variant here can add a call for every cleared slot.
+				VariantInternal::clear(dst);
 
 				ip += 2;
 			}
