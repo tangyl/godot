@@ -2963,10 +2963,17 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 								// Inline only a proven arithmetic leaf. A RefCounted
 								// receiver still needs its observable self pin. Keep
 								// the original temporary and write-back order on alias.
+								// The static call site already expands this evaluator.
+								// Keep a second copy out of the opcode dispatch loop.
+								struct DynamicLeaf {
+									static _NO_INLINE_ bool evaluate(GDScriptFunction *p_target, Variant **p_args, Variant &r_result) {
+										return p_target->_try_inline_leaf(p_args, r_result);
+									}
+								};
 								GDScriptFunction *target = entry.target;
 								const bool inlined = call_ret && target->inline_leaf != InlineLeaf::NONE &&
 										argc == target->_argument_count && call_depth < MAX_CALL_DEPTH &&
-										!owner->is_ref_counted() && target->_try_inline_leaf(argptrs, temp_ret);
+										!owner->is_ref_counted() && DynamicLeaf::evaluate(target, argptrs, temp_ret);
 								if (!inlined) {
 									temp_ret = target->call(instance, (const Variant **)argptrs, argc, err);
 								}
