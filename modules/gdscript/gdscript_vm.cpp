@@ -2960,7 +2960,16 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 								// Preserve argument validation, default arguments and
 								// return lifetime. The call may replace the instance.
 								err.error = Callable::CallError::CALL_OK;
-								temp_ret = entry.target->call(instance, (const Variant **)argptrs, argc, err);
+								// Inline only a proven arithmetic leaf. A RefCounted
+								// receiver still needs its observable self pin. Keep
+								// the original temporary and write-back order on alias.
+								GDScriptFunction *target = entry.target;
+								const bool inlined = call_ret && target->inline_leaf != InlineLeaf::NONE &&
+										argc == target->_argument_count && call_depth < MAX_CALL_DEPTH &&
+										!owner->is_ref_counted() && target->_try_inline_leaf(argptrs, temp_ret);
+								if (!inlined) {
+									temp_ret = target->call(instance, (const Variant **)argptrs, argc, err);
+								}
 								dispatched = true;
 							}
 						}
