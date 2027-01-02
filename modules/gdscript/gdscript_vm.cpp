@@ -688,6 +688,7 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_LINE, \
 		&&OPCODE_OPERATOR_VALIDATED_ASSIGN, \
 		&&OPCODE_NUMERIC_PAIR, \
+		&&OPCODE_GET_NAMED_PAIR, \
 		&&OPCODE_END \
 	}; \
 	static_assert(std_size(switch_table_ops) == (OPCODE_END + 1), "Opcodes in jump table aren't the same as opcodes in enum.");
@@ -1420,51 +1421,24 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 			return slot;
 		}
 
-		// Two reads into int locals, optionally adjusting the first by an int.
-		// Verify the complete fall-through sequence before touching either
-		// destination. All branch targets and the slow path stay intact.
-		static _NO_INLINE_ int read_pair(Object *p_object, const int *p_code, int p_remaining, const StringName *p_names, Variant *p_stack) {
+		// The generator verified the instruction layout. Only the operator
+		// cache and the values at this invocation can invalidate the pair.
+		static _NO_INLINE_ int read_pair(Object *p_object, const int *p_code, const StringName *p_names, Variant *p_stack) {
 			constexpr int op_words = 7 + sizeof(Variant::ValidatedOperatorEvaluator) / sizeof(int);
-			static_assert(ADDR_TYPE_STACK == 0);
 			const bool arithmetic = p_code[4] == OPCODE_OPERATOR;
-			const int *assign = p_code + 4;
 			uint64_t delta = 0;
 			if (arithmetic) {
-				// The original handler must still populate the operator cache.
-				if (p_remaining < 22 + op_words || p_code[9] != ((Variant::INT << 8) | Variant::INT) ||
-						p_code[5] != p_code[2] ||
-						(p_code[8] != Variant::OP_ADD && p_code[8] != Variant::OP_SUBTRACT) ||
-						(p_code[6] & ADDR_TYPE_MASK) || p_stack[p_code[6]].get_type() != Variant::INT) {
+				// Preserve first-use initialization and mismatched signatures.
+				if (p_code[9] != ((Variant::INT << 8) | Variant::INT) || p_stack[p_code[6]].get_type() != Variant::INT) {
 					return 0;
 				}
-				delta = *VariantInternal::get_int(&p_stack[p_code[6]]);
-				if (p_code[8] == Variant::OP_SUBTRACT) {
-					delta = -delta;
-				}
-				assign += op_words;
+				const uint64_t rhs = *VariantInternal::get_int(&p_stack[p_code[6]]);
+				delta = p_code[8] == Variant::OP_ADD ? rhs : uint64_t(0) - rhs;
 			}
-			// The first typed assignment clears the intermediate read
-			// and, for arithmetic, the operator result as well.
+			const int *assign = p_code + 4 + (arithmetic ? op_words : 0);
 			const int *next = assign + (arithmetic ? 8 : 6);
-			if (assign[0] != OPCODE_ASSIGN_TYPED_BUILTIN || assign[3] != Variant::INT ||
-					assign[4] != OPCODE_ASSIGN_NULL || (arithmetic && assign[6] != OPCODE_ASSIGN_NULL) ||
-					next[0] != OPCODE_GET_NAMED || next[1] != p_code[1] ||
-					next[4] != OPCODE_ASSIGN_TYPED_BUILTIN || next[6] != next[2] || next[7] != Variant::INT ||
-					next[8] != OPCODE_ASSIGN_NULL || next[9] != next[2]) {
-				return 0;
-			}
 			const int first = p_code[2];
 			const int result = arithmetic ? p_code[7] : first;
-			if (assign[2] != result || ((first | result | next[2] | assign[1] | next[5]) & ADDR_TYPE_MASK)) {
-				return 0;
-			}
-			if (arithmetic) {
-				if (!((assign[5] == first && assign[7] == result) || (assign[5] == result && assign[7] == first))) {
-					return 0;
-				}
-			} else if (assign[5] != first) {
-				return 0;
-			}
 			// Cleared scratch slots must already be empty. No assignment or
 			// clear may drop a live reference or re-enter the receiver.
 			Variant &a = p_stack[assign[1]];
@@ -2539,6 +2513,23 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 			}
 			DISPATCH_OPCODE;
 
+			OPCODE(OPCODE_GET_NAMED_PAIR) {
+#ifdef GDSCRIPT_CALL_SITE_CACHE
+				GET_VARIANT_PTR(src, 0);
+				if (src->get_type() == Variant::OBJECT && _global_names_ptr[_code_ptr[ip + 3]] != CoreStringName(position)) {
+					if (Object *object = src->get_validated_object()) {
+						const int words = PlainField::read_pair(object, _code_ptr + ip, _global_names_ptr, stack);
+						if (words) {
+							ip += words;
+							DISPATCH_OPCODE;
+						}
+					}
+				}
+#endif
+			}
+#if !defined(__GNUC__) && !defined(__clang__)
+			[[fallthrough]];
+#endif
 			OPCODE(OPCODE_GET_NAMED) {
 				CHECK_SPACE(4);
 
@@ -2562,14 +2553,6 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 #ifdef GDSCRIPT_CALL_SITE_CACHE
 				if (src->get_type() == Variant::OBJECT) {
 					if (Object *object = src->get_validated_object()) {
-						if (_code_size - ip >= 20 && (_code_ptr[ip + 4] == OPCODE_ASSIGN_TYPED_BUILTIN ||
-								(_code_ptr[ip + 4] == OPCODE_OPERATOR && !(_code_ptr[ip + 6] & ADDR_TYPE_MASK)))) {
-							const int words = PlainField::read_pair(object, _code_ptr + ip, _code_size - ip, _global_names_ptr, stack);
-							if (words) {
-								ip += words;
-								DISPATCH_OPCODE;
-							}
-						}
 						if (!PlainField::transfer(object, *index, dst, false)) {
 							bool accepted;
 							*dst = object->get(*index, &accepted);

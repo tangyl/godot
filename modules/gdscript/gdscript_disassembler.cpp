@@ -445,8 +445,9 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 
 				incr += 4;
 			} break;
+			case OPCODE_GET_NAMED_PAIR:
 			case OPCODE_GET_NAMED: {
-				text += "get_named ";
+				text += opcode == OPCODE_GET_NAMED_PAIR ? "get_named pair " : "get_named ";
 				text += DADDR(2);
 				text += " = ";
 				text += DADDR(1);

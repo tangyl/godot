@@ -85,6 +85,7 @@ class GDScriptByteCodeGenerator : public GDScriptCodeGenerator {
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
 	int clear_region_start = 0;
 	int last_temporary_clear = -1;
+	Vector<int> named_offsets;
 	int numeric_ip = -1;
 	uint32_t numeric_slot = 0;
 	Variant::Operator numeric_op = Variant::OP_MAX;
