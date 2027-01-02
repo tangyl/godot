@@ -175,6 +175,40 @@ void GDScriptByteCodeGenerator::write_start(GDScript *p_script, const StringName
 	function->_argument_count = 0;
 }
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+// Match two typed integer loads with optional arithmetic on the first.
+// All instructions after the initial GET keep their original addresses.
+static bool is_named_pair(const int *p_code, int p_remaining) {
+	using F = GDScriptFunction;
+	static_assert(F::ADDR_TYPE_STACK == 0);
+	if (p_remaining < 20) {
+		return false;
+	}
+	const bool arithmetic = p_code[4] == F::OPCODE_OPERATOR;
+	constexpr int op_words = 7 + sizeof(Variant::ValidatedOperatorEvaluator) / sizeof(int);
+	if (arithmetic && (p_remaining < 22 + op_words || p_code[5] != p_code[2] ||
+			(p_code[8] != Variant::OP_ADD && p_code[8] != Variant::OP_SUBTRACT) || (p_code[6] & F::ADDR_TYPE_MASK))) {
+		return false;
+	}
+	const int *assign = p_code + 4 + (arithmetic ? op_words : 0);
+	const int *next = assign + (arithmetic ? 8 : 6);
+	const int first = p_code[2];
+	const int result = arithmetic ? p_code[7] : first;
+	if (assign[0] != F::OPCODE_ASSIGN_TYPED_BUILTIN || assign[2] != result || assign[3] != Variant::INT ||
+			assign[4] != F::OPCODE_ASSIGN_NULL || (arithmetic && assign[6] != F::OPCODE_ASSIGN_NULL) ||
+			next[0] != F::OPCODE_GET_NAMED || next[1] != p_code[1] ||
+			next[4] != F::OPCODE_ASSIGN_TYPED_BUILTIN || next[6] != next[2] || next[7] != Variant::INT ||
+			next[8] != F::OPCODE_ASSIGN_NULL || next[9] != next[2] ||
+			((first | result | next[2] | assign[1] | next[5]) & F::ADDR_TYPE_MASK)) {
+		return false;
+	}
+	if (!arithmetic) {
+		return assign[5] == first;
+	}
+	return (assign[5] == first && assign[7] == result) || (assign[5] == result && assign[7] == first);
+}
+#endif
+
 GDScriptFunction *GDScriptByteCodeGenerator::write_end() {
 #ifdef DEBUG_ENABLED
 	if (!used_temporaries.is_empty()) {
@@ -201,6 +235,19 @@ GDScriptFunction *GDScriptByteCodeGenerator::write_end() {
 	// Match actual instruction boundaries after temporary addresses are final.
 	// Only change the producer. An alternative edge can still enter ASSIGN
 	// directly, and all branch targets and call offsets keep their meaning.
+	// Work from producer offsets, never operand words. Keep the second
+	// GET executable, including when a branch enters the sequence there.
+	int pair_end = 0;
+	for (int offset : named_offsets) {
+		if (offset < pair_end) {
+			continue;
+		}
+		if (is_named_pair(opcodes.ptr() + offset, opcodes.size() - offset)) {
+			opcodes.write[offset] = GDScriptFunction::OPCODE_GET_NAMED_PAIR;
+			constexpr int op_words = 7 + sizeof(Variant::ValidatedOperatorEvaluator) / sizeof(int);
+			pair_end = offset + (opcodes[offset + 4] == GDScriptFunction::OPCODE_OPERATOR ? 22 + op_words : 20);
+		}
+	}
 	for (int offset : validated_offsets) {
 		const int next = offset + 5;
 		if (opcodes[offset] == GDScriptFunction::OPCODE_OPERATOR_VALIDATED &&
@@ -1089,6 +1136,9 @@ void GDScriptByteCodeGenerator::write_get_named(const Address &p_target, const S
 #endif
 		return;
 	}
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	named_offsets.push_back(opcodes.size());
+#endif
 	append_opcode(GDScriptFunction::OPCODE_GET_NAMED);
 	append(p_source);
 	append(p_target);
