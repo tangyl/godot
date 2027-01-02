@@ -1540,28 +1540,36 @@ GDScript::~GDScript() {
 // Cache metadata, never an instance, value or backing array. Setters and
 // getters below must still run on each access, including reentrant ones.
 template <typename Info>
-static _FORCE_INLINE_ const Info *lookup_script_member(const HashMap<StringName, Info> &p_table, const StringName &p_name, uint64_t p_generation) {
-	struct FieldEntry {
-		uint64_t generation;
-		const void *name_key;
-		const Info *info;
-	};
-	static thread_local FieldEntry fields[64] = {};
-	FieldEntry &entry = fields[((uintptr_t(&p_name) / sizeof(StringName)) ^ p_generation) & 63];
+struct ScriptMemberLookup {
+	uint64_t generation;
+	const void *name_key;
+	const Info *info;
+	bool read_miss;
+	bool write_miss;
+};
+
+template <typename Info>
+static _FORCE_INLINE_ ScriptMemberLookup<Info> &lookup_script_member(const HashMap<StringName, Info> &p_table, const StringName &p_name, uint64_t p_generation) {
+	static thread_local ScriptMemberLookup<Info> fields[64] = {};
+	ScriptMemberLookup<Info> &entry = fields[((uintptr_t(&p_name) / sizeof(StringName)) ^ p_generation) & 63];
 	const void *key = p_name.data_unique_pointer();
-	if (likely(p_generation && entry.generation == p_generation && entry.name_key == key)) {
-		return entry.info;
+	if (unlikely(!p_generation || entry.generation != p_generation || entry.name_key != key)) {
+		entry = { p_generation, key, p_table.getptr(p_name), false, false };
 	}
-	const Info *info = p_table.getptr(p_name);
-	entry = { p_generation, key, info };
-	return info;
+	return entry;
 }
 #endif
 
 bool GDScriptInstance::set(const StringName &p_name, const Variant &p_value) {
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	ScriptMemberLookup<GDScript::MemberInfo> &entry = lookup_script_member(script->member_indices, p_name, script->lookup_generation);
+	if (entry.write_miss && script->valid) {
+		return false;
+	}
+#endif
 	{
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
-		const GDScript::MemberInfo *member = lookup_script_member(script->member_indices, p_name, script->lookup_generation);
+		const GDScript::MemberInfo *member = entry.info;
 #else
 		const GDScript::MemberInfo *member = script->member_indices.getptr(p_name);
 #endif
@@ -1588,6 +1596,9 @@ bool GDScriptInstance::set(const StringName &p_name, const Variant &p_value) {
 	}
 
 	GDScript *sptr = script.ptr();
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	const bool can_cache_miss = sptr->lookup_generation && sptr->base.is_null();
+#endif
 	while (sptr) {
 		{
 			HashMap<StringName, GDScript::MemberInfo>::ConstIterator E = sptr->static_variables_indices.find(p_name);
@@ -1616,6 +1627,13 @@ bool GDScriptInstance::set(const StringName &p_name, const Variant &p_value) {
 
 		if (likely(sptr->valid)) {
 			HashMap<StringName, GDScriptFunction *>::Iterator E = sptr->member_functions.find(GDScriptLanguage::get_singleton()->strings._set);
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+			// Only the initial class is covered by the cached generation.
+			// A hook can decline an access and still have side effects.
+			if (!E && can_cache_miss) {
+				entry.write_miss = true;
+			}
+#endif
 			if (E) {
 				Variant name = p_name;
 				const Variant *args[2] = { &name, &p_value };
@@ -1635,9 +1653,15 @@ bool GDScriptInstance::set(const StringName &p_name, const Variant &p_value) {
 }
 
 bool GDScriptInstance::get(const StringName &p_name, Variant &r_ret) const {
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	ScriptMemberLookup<GDScript::MemberInfo> &entry = lookup_script_member(script->member_indices, p_name, script->lookup_generation);
+	if (entry.read_miss && script->valid) {
+		return false;
+	}
+#endif
 	{
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
-		const GDScript::MemberInfo *member = lookup_script_member(script->member_indices, p_name, script->lookup_generation);
+		const GDScript::MemberInfo *member = entry.info;
 #else
 		const GDScript::MemberInfo *member = script->member_indices.getptr(p_name);
 #endif
@@ -1654,6 +1678,9 @@ bool GDScriptInstance::get(const StringName &p_name, Variant &r_ret) const {
 	}
 
 	const GDScript *sptr = script.ptr();
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	const bool can_cache_miss = sptr->lookup_generation && sptr->base.is_null();
+#endif
 	while (sptr) {
 		{
 			HashMap<StringName, Variant>::ConstIterator E = sptr->constants.find(p_name);
@@ -1707,6 +1734,13 @@ bool GDScriptInstance::get(const StringName &p_name, Variant &r_ret) const {
 
 		if (likely(sptr->valid)) {
 			HashMap<StringName, GDScriptFunction *>::ConstIterator E = sptr->member_functions.find(GDScriptLanguage::get_singleton()->strings._get);
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+			// Only the initial class is covered by the cached generation.
+			// A hook can decline an access and still have side effects.
+			if (!E && can_cache_miss) {
+				entry.read_miss = true;
+			}
+#endif
 			if (E) {
 				Variant name = p_name;
 				const Variant *args[1] = { &name };
