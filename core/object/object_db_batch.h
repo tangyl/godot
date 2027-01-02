@@ -30,6 +30,9 @@
 
 #pragma once
 
+#include "core/object/object.h"
+#include "core/templates/safe_refcount.h"
+
 #include "modules/modules_enabled.gen.h"
 
 #include <atomic>
@@ -42,33 +45,60 @@ class Variant;
 namespace ObjectDBBatch {
 bool validate_non_ref_objects(const Variant *p_values, int p_count);
 
-// A memo of callback-free native position setters, independent of any
-// particular array. Only the main thread can populate it, after validating
-// the current Variant against ObjectDB. An ID includes the slot generation.
-// Atomics allow unrelated worker invalidations to collide harmlessly. They
-// do not replace scene-tree threading rules or protect object lifetimes.
+// A positive flag belongs to a live ObjectDB slot. It can only be used
+// after checking the Variant's generation and pointer against that slot.
+// remove_instance clears it before recycling the slot. Keep the flags in
+// stable, lazily allocated pages so ObjectSlot and its free list do not
+// grow, and a worker can invalidate without accessing relocatable storage.
 class PositionEligibility {
 #if defined(MODULE_GDSCRIPT_ENABLED) && !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(_3D_DISABLED)
-	static constexpr int CAPACITY = 16384;
-	inline static std::atomic<uint64_t> entries[CAPACITY] = {};
+	static constexpr uint32_t PAGE_BITS = 12;
+	static constexpr uint32_t FLAGS_PER_PAGE = 1u << PAGE_BITS;
+	struct Page {
+		SafeFlag flags[FLAGS_PER_PAGE];
+	};
+	inline static std::atomic<Page *> pages[1u << (OBJECTDB_SLOT_MAX_COUNT_BITS - PAGE_BITS)] = {};
+
+	static Page *allocate_page(uint32_t p_page);
 
 public:
 	static inline bool contains(uint64_t p_id) {
-		return entries[p_id % CAPACITY].load(std::memory_order_relaxed) == p_id;
+		const uint32_t slot = p_id & OBJECTDB_SLOT_MAX_COUNT_MASK;
+		const Page *page = pages[slot >> PAGE_BITS].load(std::memory_order_acquire);
+		return page && page->flags[slot & (FLAGS_PER_PAGE - 1)].is_set();
 	}
 
+	// Only the main thread can set a flag, outside the ObjectDB lock.
 	static inline void remember(uint64_t p_id) {
-		entries[p_id % CAPACITY].store(p_id, std::memory_order_relaxed);
+		const uint32_t slot = p_id & OBJECTDB_SLOT_MAX_COUNT_MASK;
+		Page *page = pages[slot >> PAGE_BITS].load(std::memory_order_acquire);
+		if (unlikely(!page)) {
+			page = allocate_page(slot >> PAGE_BITS);
+		}
+		page->flags[slot & (FLAGS_PER_PAGE - 1)].set();
 	}
 
 	static inline void invalidate(uint64_t p_id) {
-		if (p_id && contains(p_id)) {
-			entries[p_id % CAPACITY].store(0, std::memory_order_relaxed);
+		if (!p_id || (p_id & OBJECTDB_REFERENCE_BIT)) {
+			return;
+		}
+		const uint32_t slot = p_id & OBJECTDB_SLOT_MAX_COUNT_MASK;
+		Page *page = pages[slot >> PAGE_BITS].load(std::memory_order_acquire);
+		if (page) {
+			SafeFlag &flag = page->flags[slot & (FLAGS_PER_PAGE - 1)];
+			if (flag.is_set()) {
+				flag.clear();
+			}
 		}
 	}
+
+	static void cleanup();
 #else
 public:
+	static inline bool contains(uint64_t) { return false; }
+	static inline void remember(uint64_t) {}
 	static inline void invalidate(uint64_t) {}
+	static inline void cleanup() {}
 #endif
 };
 }

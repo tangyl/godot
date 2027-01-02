@@ -2573,9 +2573,6 @@ ObjectID ObjectDB::add_instance(Object *p_object) {
 
 void ObjectDB::remove_instance(Object *p_object) {
 	uint64_t t = p_object->get_instance_id();
-	if (!(t & OBJECTDB_REFERENCE_BIT)) {
-		ObjectDBBatch::PositionEligibility::invalidate(t);
-	}
 	uint32_t slot = t & OBJECTDB_SLOT_MAX_COUNT_MASK; //slot is always valid on valid object
 
 	spin_lock.lock();
@@ -2595,6 +2592,8 @@ void ObjectDB::remove_instance(Object *p_object) {
 	}
 
 #endif
+	// Never let a replacement inherit the old object's eligibility.
+	ObjectDBBatch::PositionEligibility::invalidate(t);
 	//decrease slot count
 	slot_count--;
 	//set the free slot properly
@@ -2606,6 +2605,25 @@ void ObjectDB::remove_instance(Object *p_object) {
 
 	spin_lock.unlock();
 }
+
+#if defined(MODULE_GDSCRIPT_ENABLED) && !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(_3D_DISABLED)
+ObjectDBBatch::PositionEligibility::Page *ObjectDBBatch::PositionEligibility::allocate_page(uint32_t p_page) {
+	Page *page = memnew(Page);
+	pages[p_page].store(page, std::memory_order_release);
+	return page;
+}
+
+void ObjectDBBatch::PositionEligibility::cleanup() {
+	// The engine has stopped all users of ObjectDB by this point.
+	for (std::atomic<Page *> &entry : pages) {
+		Page *page = entry.load(std::memory_order_relaxed);
+		if (page) {
+			entry.store(nullptr, std::memory_order_relaxed);
+			memdelete(page);
+		}
+	}
+}
+#endif
 
 // Keep slot internals inside ObjectDB. The validator is installed once at
 // core startup and has no dependency on scene or scripting types.
@@ -2693,4 +2711,5 @@ void ObjectDB::cleanup() {
 	slot_count = 0;
 	slot_max = 0;
 	spin_lock.unlock();
+	ObjectDBBatch::PositionEligibility::cleanup();
 }
