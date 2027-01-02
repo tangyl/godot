@@ -3296,10 +3296,26 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 #ifdef DEBUG_ENABLED
 				bool call_async = (_code_ptr[ip]) == OPCODE_CALL_ASYNC;
 #endif
-				LOAD_INSTRUCTION_ARGS
-				CHECK_SPACE(3 + instr_arg_count);
-
-				ip += instr_arg_count;
+#ifdef GDSCRIPT_CALL_SITE_CACHE
+				// Three arguments, receiver and result. Resolve these five
+				// addresses directly only when every operand is on the stack.
+				// Keep the ordinary argument array for validation and fallback.
+				if (*site == OPCODE_CALL_RETURN && site[1] == 5 &&
+						((site[2] | site[3] | site[4] | site[5] | site[6]) & ADDR_TYPE_MASK) == 0) {
+					static_assert(ADDR_TYPE_STACK == 0);
+					instruction_args[0] = &stack[site[2]];
+					instruction_args[1] = &stack[site[3]];
+					instruction_args[2] = &stack[site[4]];
+					instruction_args[3] = &stack[site[5]];
+					instruction_args[4] = &stack[site[6]];
+					ip += 6;
+				} else
+#endif
+				{
+					LOAD_INSTRUCTION_ARGS
+					CHECK_SPACE(3 + instr_arg_count);
+					ip += instr_arg_count;
+				}
 
 				int argc = _code_ptr[ip + 1];
 				GD_ERR_BREAK(argc < 0);
