@@ -296,7 +296,7 @@ Variant Variant::get_named(const StringName &p_member, bool &r_valid) const {
 			// For tiny records, compare the existing keys in place instead.
 			// StringName to String is a lossless conversion for named
 			// access. Keep other typed keys and misses on the normal path.
-			if (dict.size() <= 2) {
+			if (dict.size() <= 4) {
 				const uint32_t key_type = dict.get_typed_key_builtin();
 				if (key_type == NIL || key_type == STRING || key_type == STRING_NAME) {
 					for (const KeyValue<Variant, Variant> &entry : dict) {
