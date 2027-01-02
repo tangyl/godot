@@ -2935,10 +2935,91 @@ struct ScalarAggregate {
 		return true;
 	}
 
-	// Bounded interprocedural proof: the literal has one use, and the
-	// callee only reads two known slots. Do not generalize to a function
-	// that can publish the argument, call user code or suspend.
-	const Parser::CallNode *borrow(const Parser::ClassNode *p_class, const Node *p_next, const StringName &p_native, Variant::Operator &r_op) {
+	// A short postorder program, local to this call. Keep the callee's
+	// grouping and operator types, including intermediate rounding.
+	struct Projection {
+		enum Kind { FIELD, PARAMETER, CONSTANT, BINARY } kind;
+		Variant::Type type;
+		int left = -1;
+		int right = -1;
+		Variant::Operator op = Variant::OP_MAX;
+		const Expr *constant = nullptr;
+	};
+	LocalVector<Projection> projection;
+
+	static bool numeric(Variant::Type p_type) {
+		return p_type == Variant::INT || p_type == Variant::FLOAT || p_type == Variant::VECTOR2 || p_type == Variant::VECTOR3;
+	}
+
+	int project(const Expr *p_expr, const Parser::FunctionNode *p_fn, int &r_budget) {
+		if (!p_expr || --r_budget < 0) {
+			return -1;
+		}
+
+		if (p_expr->is_constant && numeric(p_expr->reduced_value.get_type())) {
+			// The caller and callee have distinct constant pools. Interning
+			// across them can collapse signed zeros or different NaN payloads,
+			// including individual vector components. Keep such values local.
+			const Variant &literal = p_expr->reduced_value;
+			if (literal.get_type() != Variant::INT) {
+				if (literal.get_type() != Variant::FLOAT || double(literal) == 0.0 || Math::is_nan(double(literal))) {
+					return -1;
+				}
+			}
+			projection.push_back({ Projection::CONSTANT, literal.get_type(), -1, -1, Variant::OP_MAX, p_expr });
+		} else if (p_expr->type == Node::SUBSCRIPT) {
+			const auto *site = static_cast<const Parser::SubscriptNode *>(p_expr);
+			if (site->base->type != Node::IDENTIFIER) {
+				return -1;
+			}
+			const auto *base = static_cast<const Id *>(site->base);
+			if (base->source != Id::FUNCTION_PARAMETER || base->parameter_source != p_fn->parameters[0] || !record_access(site)) {
+				return -1;
+			}
+			const int index = accesses[accesses.size() - 1].index;
+			const Variant::Type type = values[index]->type_constraint.builtin_type;
+			if (!numeric(type)) {
+				return -1;
+			}
+			projection.push_back({ Projection::FIELD, type, index });
+		} else if (p_expr->type == Node::IDENTIFIER) {
+			const auto *id = static_cast<const Id *>(p_expr);
+			if (id->source != Id::FUNCTION_PARAMETER) {
+				return -1;
+			}
+			// The container itself is never a legal value in this expression.
+			const int index = p_fn->parameters.find(id->parameter_source);
+			if (index <= 0) {
+				return -1;
+			}
+			projection.push_back({ Projection::PARAMETER, p_fn->parameters[index]->type_constraint.builtin_type, index });
+		} else if (p_expr->type == Node::BINARY_OPERATOR) {
+			const auto *op = static_cast<const Parser::BinaryOpNode *>(p_expr);
+			if (op->variant_op != Variant::OP_ADD && op->variant_op != Variant::OP_SUBTRACT && op->variant_op != Variant::OP_MULTIPLY) {
+				return -1;
+			}
+			const int lhs = project(op->left_operand, p_fn, r_budget);
+			if (lhs < 0) {
+				return -1;
+			}
+			const int rhs = project(op->right_operand, p_fn, r_budget);
+			if (rhs < 0) {
+				return -1;
+			}
+			const Variant::Type type = Variant::get_operator_return_type(op->variant_op, projection[lhs].type, projection[rhs].type);
+			if (!numeric(type)) {
+				return -1;
+			}
+			projection.push_back({ Projection::BINARY, type, lhs, rhs, op->variant_op });
+		} else {
+			return -1;
+		}
+		return int(projection.size()) - 1;
+	}
+
+	// The aggregate has one use and every read in the resolved helper is
+	// accounted for. Do not inline a publisher, callback or coroutine.
+	const Parser::CallNode *borrow(const Parser::ClassNode *p_class, const Node *p_next, const StringName &p_native) {
 		const Expr *rhs = nullptr;
 		if (p_next->type == Node::RETURN) {
 			rhs = static_cast<const Parser::ReturnNode *>(p_next)->return_value;
@@ -2946,18 +3027,18 @@ struct ScalarAggregate {
 			const auto *assign = static_cast<const Parser::AssignmentNode *>(p_next);
 			const Expr *dst = assign->assignee;
 			if (dst->type != Node::IDENTIFIER || static_cast<const Id *>(dst)->source != Id::LOCAL_VARIABLE ||
-					!is_scalar(dst) || dst->type_constraint.builtin_type != Variant::INT) {
+					!is_scalar(dst) || !numeric(dst->type_constraint.builtin_type)) {
 				return nullptr;
 			}
 			rhs = assign->assigned_value;
 		}
-		if (!rhs || rhs->type != Node::CALL || !is_scalar(rhs) || rhs->type_constraint.builtin_type != Variant::INT) {
+		if (!rhs || rhs->type != Node::CALL || !is_scalar(rhs) || !numeric(rhs->type_constraint.builtin_type)) {
 			return nullptr;
 		}
 		const auto *call = static_cast<const Parser::CallNode *>(rhs);
 		const StringName &name = call->function_name;
 		if (call->is_super || call->is_static || call->get_callee_type() != Node::IDENTIFIER ||
-				call->arguments.size() != 1 || call->arguments[0]->type != Node::IDENTIFIER ||
+				call->arguments.is_empty() || call->arguments.size() > 4 || call->arguments[0]->type != Node::IDENTIFIER ||
 				name == SNAME("new") || name == SNAME("_ready") || name == SNAME("free") ||
 				!p_class->has_function(name) || Parser::get_builtin_type(name) < Variant::VARIANT_MAX ||
 				Variant::has_utility_function(name) || GDScriptUtilityFunctions::function_exists(name) || ClassDB::has_method(p_native, name)) {
@@ -2966,7 +3047,7 @@ struct ScalarAggregate {
 		const auto *arg = static_cast<const Id *>(call->arguments[0]);
 		const auto *fn = p_class->get_member(name).function;
 		if (arg->source != Id::LOCAL_VARIABLE || arg->variable_source != local || fn->is_static || fn->is_abstract ||
-				fn->is_coroutine || fn->is_vararg() || fn->parameters.size() != 1 || !fn->default_arg_values.is_empty() ||
+				fn->is_coroutine || fn->is_vararg() || fn->parameters.size() != call->arguments.size() || !fn->default_arg_values.is_empty() ||
 				!fn->body || fn->body->statements.size() != 1 || fn->body->statements[0]->type != Node::RETURN) {
 			return nullptr;
 		}
@@ -2974,31 +3055,25 @@ struct ScalarAggregate {
 		const auto &ret = fn->return_type_constraint;
 		if (param.kind != Parser::DataType::BUILTIN || !param.is_hard_type() || param.has_container_element_types() ||
 				param.builtin_type != (keys.is_empty() ? Variant::ARRAY : Variant::DICTIONARY) ||
-				ret.kind != Parser::DataType::BUILTIN || !ret.is_hard_type() || ret.builtin_type != Variant::INT) {
+				ret.kind != Parser::DataType::BUILTIN || !ret.is_hard_type() || ret.builtin_type != rhs->type_constraint.builtin_type) {
 			return nullptr;
+		}
+		for (uint32_t i = 1; i < call->arguments.size(); i++) {
+			// Only direct scalar reads. Evaluating a call, getter or conversion
+			// before the fallback constructs its argument could change behavior.
+			const Expr *extra = call->arguments[i];
+			const auto &formal = fn->parameters[i]->type_constraint;
+			if ((!extra->is_constant && extra->type != Node::IDENTIFIER) || !visit(extra, true) ||
+					formal.kind != Parser::DataType::BUILTIN || !formal.is_hard_type() || !numeric(formal.builtin_type) ||
+					formal.builtin_type != extra->type_constraint.builtin_type) {
+				return nullptr;
+			}
 		}
 		const Expr *value = static_cast<const Parser::ReturnNode *>(fn->body->statements[0])->return_value;
-		if (!value || value->type != Node::BINARY_OPERATOR) {
+		int budget = 15;
+		const int root = project(value, fn, budget);
+		if (root < 0 || accesses.is_empty() || projection[root].type != ret.builtin_type) {
 			return nullptr;
-		}
-		const auto *op = static_cast<const Parser::BinaryOpNode *>(value);
-		r_op = op->variant_op;
-		if (r_op != Variant::OP_ADD && r_op != Variant::OP_SUBTRACT && r_op != Variant::OP_MULTIPLY) {
-			return nullptr;
-		}
-		for (const Expr *operand : { op->left_operand, op->right_operand }) {
-			if (operand->type != Node::SUBSCRIPT) {
-				return nullptr;
-			}
-			const auto *site = static_cast<const Parser::SubscriptNode *>(operand);
-			if (site->base->type != Node::IDENTIFIER) {
-				return nullptr;
-			}
-			const auto *base = static_cast<const Id *>(site->base);
-			if (base->source != Id::FUNCTION_PARAMETER || base->parameter_source != fn->parameters[0] ||
-					!record_access(site) || values[accesses[accesses.size() - 1].index]->type_constraint.builtin_type != Variant::INT) {
-				return nullptr;
-			}
 		}
 		return call;
 	}
@@ -3409,9 +3484,8 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 						ScalarAggregate candidate;
 						candidate.local = lv;
 						candidate.require_scalar_inputs = true;
-						Variant::Operator op = Variant::OP_MAX;
 						const auto *call = candidate.collect(lv->initializer)
-								? candidate.borrow(codegen.class_node, p_block->statements[i + 1], codegen.script->native->get_name(), op)
+								? candidate.borrow(codegen.class_node, p_block->statements[i + 1], codegen.script->native->get_name())
 								: nullptr;
 						if (call) {
 							// Evaluate inputs exactly once, in source order. Preserve both
@@ -3435,8 +3509,52 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 								inputs.push_back(value);
 								values.push_back(value);
 							}
+							Vector<Address> args;
+							args.push_back(local);
+							for (uint32_t j = 1; j < call->arguments.size(); j++) {
+								args.push_back(_parse_expression(codegen, err, call->arguments[j]));
+								if (err) {
+									return err;
+								}
+							}
 							gen->write_if_borrowable(container, local);
-							gen->write_binary_operator(result, op, values[candidate.accesses[0].index], values[candidate.accesses[1].index]);
+							using Projection = ScalarAggregate::Projection;
+							LocalVector<Address> operands;
+							int temporaries = 0;
+							for (const Projection &part : candidate.projection) {
+								Address dst;
+								const bool last = operands.size() + 1 == candidate.projection.size();
+								switch (part.kind) {
+									case Projection::FIELD:
+										dst = values[part.left];
+										break;
+									case Projection::PARAMETER:
+										dst = args[part.left];
+										break;
+									case Projection::CONSTANT:
+										dst = codegen.add_constant(part.constant->reduced_value);
+										break;
+									case Projection::BINARY: {
+										dst = result;
+										if (!last) {
+											GDScriptDataType type;
+											type.kind = GDScriptDataType::BUILTIN;
+											type.builtin_type = part.type;
+											dst = codegen.add_temporary(type);
+											temporaries++;
+										}
+										gen->write_binary_operator(dst, part.op, operands[part.left], operands[part.right]);
+									} break;
+								}
+								if (last && part.kind != Projection::BINARY) {
+									gen->write_assign(result, dst);
+								}
+								operands.push_back(dst);
+							}
+							while (temporaries > 0) {
+								gen->pop_temporary();
+								temporaries--;
+							}
 							gen->write_else();
 							if (candidate.keys.is_empty()) {
 								gen->write_construct_array(container, inputs);
@@ -3451,8 +3569,6 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 							}
 							gen->pop_temporary();
 							gen->clear_temporaries();
-							Vector<Address> args;
-							args.push_back(local);
 							gen->write_call_self(result, call->function_name, args);
 							gen->write_endif();
 							// The adjacent expression consumes this temporary normally.
