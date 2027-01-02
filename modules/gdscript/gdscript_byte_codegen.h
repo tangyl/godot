@@ -80,6 +80,7 @@ class GDScriptByteCodeGenerator : public GDScriptCodeGenerator {
 
 	Vector<int> opcodes;
 	Vector<int> call_return_offsets;
+	Vector<int> validated_offsets;
 	List<RBMap<StringName, int>> stack_id_stack;
 	RBMap<StringName, int> stack_identifiers;
 	List<int> stack_identifiers_counts;
@@ -382,6 +383,11 @@ class GDScriptByteCodeGenerator : public GDScriptCodeGenerator {
 	}
 
 	void append_opcode(GDScriptFunction::Opcode p_code) {
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+		if (p_code == GDScriptFunction::OPCODE_OPERATOR_VALIDATED) {
+			validated_offsets.push_back(opcodes.size());
+		}
+#endif
 		opcodes.push_back(p_code);
 	}
 

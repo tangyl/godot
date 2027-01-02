@@ -129,8 +129,9 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 
 				incr += 7 + _pointer_size;
 			} break;
+			case OPCODE_OPERATOR_VALIDATED_ASSIGN:
 			case OPCODE_OPERATOR_VALIDATED: {
-				text += "validated operator ";
+				text += opcode == OPCODE_OPERATOR_VALIDATED_ASSIGN ? "validated operator with copy " : "validated operator ";
 
 				text += DADDR(3);
 				text += " = ";
