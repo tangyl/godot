@@ -1291,6 +1291,12 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 		} break;
 		case GDScriptParser::Node::CALL: {
 			const GDScriptParser::CallNode *call = static_cast<const GDScriptParser::CallNode *>(p_expression);
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+			if (call == codegen.borrowed_call) {
+				codegen.borrowed_call = nullptr;
+				return codegen.borrowed_result;
+			}
+#endif
 			bool is_awaited = p_expression == awaited_node;
 			GDScriptDataType type = _gdtype_from_datatype(call->get_datatype(), codegen.script);
 			GDScriptCodeGenerator::Address result;
@@ -2625,6 +2631,7 @@ struct ScalarAggregate {
 	using Expr = Parser::ExpressionNode;
 	using Id = Parser::IdentifierNode;
 	const Parser::VariableNode *local = nullptr;
+	bool require_scalar_inputs = false;
 	LocalVector<const Expr *> values;
 	LocalVector<StringName> keys;
 	struct Access {
@@ -2716,6 +2723,10 @@ struct ScalarAggregate {
 		if (base->source != Id::LOCAL_VARIABLE || base->variable_source != local) {
 			return false;
 		}
+		return record_access(p_site);
+	}
+
+	bool record_access(const Parser::SubscriptNode *p_site) {
 		int64_t index = -1;
 		if (keys.is_empty()) {
 			if (p_site->is_attribute || !p_site->index->is_constant || p_site->index->reduced_value.get_type() != Variant::INT) {
@@ -2743,6 +2754,11 @@ struct ScalarAggregate {
 
 	bool visit(const Expr *p_expr, bool p_input = false, int p_depth = 0) {
 		if (!p_expr || p_depth > 32) {
+			return false;
+		}
+		// Borrowing bypasses statement-end cleanup on a hit. A scalar
+		// result alone does not rule out owning intermediate values.
+		if (require_scalar_inputs && p_input && !is_scalar(p_expr)) {
 			return false;
 		}
 		if (p_expr->is_constant) {
@@ -2914,6 +2930,74 @@ struct ScalarAggregate {
 			}
 		}
 		return true;
+	}
+
+	// Bounded interprocedural proof: the literal has one use, and the
+	// callee only reads two known slots. Do not generalize to a function
+	// that can publish the argument, call user code or suspend.
+	const Parser::CallNode *borrow(const Parser::ClassNode *p_class, const Node *p_next, const StringName &p_native, Variant::Operator &r_op) {
+		const Expr *rhs = nullptr;
+		if (p_next->type == Node::RETURN) {
+			rhs = static_cast<const Parser::ReturnNode *>(p_next)->return_value;
+		} else if (p_next->type == Node::ASSIGNMENT) {
+			const auto *assign = static_cast<const Parser::AssignmentNode *>(p_next);
+			const Expr *dst = assign->assignee;
+			if (dst->type != Node::IDENTIFIER || static_cast<const Id *>(dst)->source != Id::LOCAL_VARIABLE ||
+					!is_scalar(dst) || dst->get_datatype().builtin_type != Variant::INT) {
+				return nullptr;
+			}
+			rhs = assign->assigned_value;
+		}
+		if (!rhs || rhs->type != Node::CALL || !is_scalar(rhs) || rhs->get_datatype().builtin_type != Variant::INT) {
+			return nullptr;
+		}
+		const auto *call = static_cast<const Parser::CallNode *>(rhs);
+		const StringName &name = call->function_name;
+		if (call->is_super || call->is_static || call->get_callee_type() != Node::IDENTIFIER ||
+				call->arguments.size() != 1 || call->arguments[0]->type != Node::IDENTIFIER ||
+				name == SNAME("new") || name == SNAME("_ready") || name == SNAME("free") ||
+				!p_class->has_function(name) || Parser::get_builtin_type(name) < Variant::VARIANT_MAX ||
+				Variant::has_utility_function(name) || GDScriptUtilityFunctions::function_exists(name) || ClassDB::has_method(p_native, name)) {
+			return nullptr;
+		}
+		const auto *arg = static_cast<const Id *>(call->arguments[0]);
+		const auto *fn = p_class->get_member(name).function;
+		if (arg->source != Id::LOCAL_VARIABLE || arg->variable_source != local || fn->is_static || fn->is_abstract ||
+				fn->is_coroutine || fn->is_vararg() || fn->parameters.size() != 1 || !fn->default_arg_values.is_empty() ||
+				!fn->body || fn->body->statements.size() != 1 || fn->body->statements[0]->type != Node::RETURN) {
+			return nullptr;
+		}
+		const auto &param = fn->parameters[0]->get_datatype();
+		const auto &ret = fn->get_datatype();
+		if (param.kind != Parser::DataType::BUILTIN || !param.is_hard_type() || param.has_container_element_types() ||
+				param.builtin_type != (keys.is_empty() ? Variant::ARRAY : Variant::DICTIONARY) ||
+				ret.kind != Parser::DataType::BUILTIN || !ret.is_hard_type() || ret.builtin_type != Variant::INT) {
+			return nullptr;
+		}
+		const Expr *value = static_cast<const Parser::ReturnNode *>(fn->body->statements[0])->return_value;
+		if (!value || value->type != Node::BINARY_OPERATOR) {
+			return nullptr;
+		}
+		const auto *op = static_cast<const Parser::BinaryOpNode *>(value);
+		r_op = op->variant_op;
+		if (r_op != Variant::OP_ADD && r_op != Variant::OP_SUBTRACT && r_op != Variant::OP_MULTIPLY) {
+			return nullptr;
+		}
+		for (const Expr *operand : { op->left_operand, op->right_operand }) {
+			if (operand->type != Node::SUBSCRIPT) {
+				return nullptr;
+			}
+			const auto *site = static_cast<const Parser::SubscriptNode *>(operand);
+			if (site->base->type != Node::IDENTIFIER) {
+				return nullptr;
+			}
+			const auto *base = static_cast<const Id *>(site->base);
+			if (base->source != Id::FUNCTION_PARAMETER || base->parameter_source != fn->parameters[0] ||
+					!record_access(site) || values[accesses[accesses.size() - 1].index]->get_datatype().builtin_type != Variant::INT) {
+				return nullptr;
+			}
+		}
+		return call;
 	}
 
 	bool analyze(const Parser::VariableNode *p_local, const Parser::SuiteNode *p_block, int p_next) {
@@ -3316,6 +3400,64 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 							codegen.scalar_accesses.insert(item.site, snapshots[item.index]);
 						}
 						break;
+					}
+					if (i + 2 == int(p_block->statements.size()) && !lv->use_conversion_assign &&
+							!language->should_track_call_stack() && !language->should_track_locals() &&
+							codegen.class_node && codegen.function_node && !codegen.function_node->is_static && !codegen.is_static) {
+						ScalarAggregate candidate;
+						candidate.local = lv;
+						candidate.require_scalar_inputs = true;
+						Variant::Operator op = Variant::OP_MAX;
+						const auto *call = candidate.collect(lv->initializer)
+								? candidate.borrow(codegen.class_node, p_block->statements[i + 1], codegen.script->native->get_name(), op)
+								: nullptr;
+						if (call) {
+							// Evaluate inputs exactly once, in source order. Preserve both
+							// the original key types and the reference-slot allocation order.
+							using Address = GDScriptCodeGenerator::Address;
+							const Address result = codegen.add_temporary(_gdtype_from_datatype(call->get_datatype(), codegen.script));
+							const Address container = codegen.add_temporary(_gdtype_from_datatype(lv->initializer->get_datatype(), codegen.script));
+							Vector<Address> inputs;
+							LocalVector<Address> values;
+							for (uint32_t j = 0; j < candidate.values.size(); j++) {
+								if (!candidate.keys.is_empty()) {
+									const auto *dict = static_cast<const GDScriptParser::DictionaryNode *>(lv->initializer);
+									inputs.push_back(dict->style == GDScriptParser::DictionaryNode::LUA_TABLE
+													? codegen.add_constant(candidate.keys[j])
+													: codegen.add_constant(dict->elements[j].key->reduced_value));
+								}
+								const Address value = _parse_expression(codegen, err, candidate.values[j]);
+								if (err) {
+									return err;
+								}
+								inputs.push_back(value);
+								values.push_back(value);
+							}
+							gen->write_if_borrowable(container, local);
+							gen->write_binary_operator(result, op, values[candidate.accesses[0].index], values[candidate.accesses[1].index]);
+							gen->write_else();
+							if (candidate.keys.is_empty()) {
+								gen->write_construct_array(container, inputs);
+							} else {
+								gen->write_construct_dictionary(container, inputs);
+							}
+							gen->write_assign(local, container);
+							for (const Address &value : values) {
+								if (value.mode == Address::TEMPORARY) {
+									gen->pop_temporary();
+								}
+							}
+							gen->pop_temporary();
+							gen->clear_temporaries();
+							Vector<Address> args;
+							args.push_back(local);
+							gen->write_call_self(result, call->function_name, args);
+							gen->write_endif();
+							// The adjacent expression consumes this temporary normally.
+							codegen.borrowed_call = call;
+							codegen.borrowed_result = result;
+							break;
+						}
 					}
 				}
 #endif
