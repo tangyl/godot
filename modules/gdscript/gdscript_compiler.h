@@ -81,6 +81,9 @@ class GDScriptCompiler {
 		GDScriptCodeGenerator *generator = nullptr;
 		HashMap<StringName, GDScriptCodeGenerator::Address> parameters;
 		HashMap<StringName, GDScriptCodeGenerator::Address> locals;
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+		HashMap<const GDScriptParser::SubscriptNode *, GDScriptCodeGenerator::Address> scalar_reads;
+#endif
 		List<HashMap<StringName, GDScriptCodeGenerator::Address>> locals_stack;
 		bool is_static = false;
 
