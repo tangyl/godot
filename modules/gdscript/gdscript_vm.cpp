@@ -2639,6 +2639,27 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 						DISPATCH_OPCODE;
 					}
 				}
+				// For a small record with an untyped key, copy a matching
+				// scalar straight into a cleared temporary. A live destination
+				// could run a destructor and mutate the dictionary.
+				if (src->get_type() == Variant::DICTIONARY && dst->get_type() == Variant::NIL) {
+					const Dictionary &record = *VariantInternal::get_dictionary(src);
+					if (record.size() <= 2 && !record.is_typed_key()) {
+						for (const KeyValue<Variant, Variant> &item : record) {
+							if (item.value.get_type() == Variant::INT &&
+									((item.key.get_type() == Variant::STRING_NAME && *VariantInternal::get_string_name(&item.key) == *index) ||
+											(item.key.get_type() == Variant::STRING && *VariantInternal::get_string(&item.key) == *index))) {
+								VariantInternal::set_type(*dst, Variant::INT);
+								*VariantInternal::get_int(dst) = *VariantInternal::get_int(&item.value);
+								break;
+							}
+						}
+						if (dst->get_type() == Variant::INT) {
+							ip += 4;
+							DISPATCH_OPCODE;
+						}
+					}
+				}
 #endif
 				bool valid;
 #ifdef DEBUG_ENABLED
