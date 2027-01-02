@@ -203,7 +203,8 @@ GDScriptFunction *GDScriptByteCodeGenerator::write_end() {
 	// directly, and all branch targets and call offsets keep their meaning.
 	for (int offset : validated_offsets) {
 		const int next = offset + 5;
-		if (opcodes[next] == GDScriptFunction::OPCODE_ASSIGN && opcodes[next + 2] == opcodes[offset + 3]) {
+		if (opcodes[offset] == GDScriptFunction::OPCODE_OPERATOR_VALIDATED &&
+				opcodes[next] == GDScriptFunction::OPCODE_ASSIGN && opcodes[next + 2] == opcodes[offset + 3]) {
 			opcodes.write[offset] = GDScriptFunction::OPCODE_OPERATOR_VALIDATED_ASSIGN;
 		}
 	}
@@ -640,6 +641,47 @@ void GDScriptByteCodeGenerator::write_binary_operator(const Address &p_target, V
 			append(p_target);
 			return;
 		}
+
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+		// Track instruction starts at emission, never by interpreting operand
+		// words as opcodes. Temporary addresses are relocated at write_end().
+		const Variant::Type number_type = p_left_operand.type.builtin_type;
+		if (p_target.mode == Address::TEMPORARY && number_type == p_right_operand.type.builtin_type &&
+				temporaries[p_target.address].type == number_type &&
+				(number_type == Variant::INT || number_type == Variant::FLOAT) &&
+				(p_operator == Variant::OP_ADD || p_operator == Variant::OP_MULTIPLY ||
+						(number_type == Variant::INT && p_operator == Variant::OP_BIT_AND))) {
+			using Pair = GDScriptFunction::NumericPair;
+			Pair pair = Pair::NONE;
+			const int offset = opcodes.size();
+			if (numeric_ip >= 0 && offset - numeric_ip == 5 && temporaries[numeric_slot].type == number_type &&
+					((p_left_operand.mode == Address::TEMPORARY && p_left_operand.address == numeric_slot) ||
+							(p_right_operand.mode == Address::TEMPORARY && p_right_operand.address == numeric_slot))) {
+				// Temporary slots are pooled by type, so the shared slot fixes
+				// the type of both operations.
+				if (numeric_op == Variant::OP_MULTIPLY && p_operator == Variant::OP_ADD) {
+					pair = number_type == Variant::INT ? Pair::MUL_ADD : Pair::FLOAT_MUL_ADD;
+				} else if (numeric_op == Variant::OP_ADD && p_operator == Variant::OP_MULTIPLY) {
+					pair = number_type == Variant::INT ? Pair::ADD_MUL : Pair::FLOAT_ADD_MUL;
+				} else if (numeric_op == Variant::OP_ADD && p_operator == Variant::OP_BIT_AND) {
+					pair = Pair::ADD_AND;
+				} else if (numeric_op == Variant::OP_BIT_AND && p_operator == Variant::OP_ADD) {
+					pair = Pair::AND_ADD;
+				} else if (number_type == Variant::INT && numeric_op == Variant::OP_ADD && p_operator == Variant::OP_ADD) {
+					pair = Pair::ADD_ADD;
+				}
+			}
+			if (pair != Pair::NONE) {
+				opcodes.write[numeric_ip] = GDScriptFunction::OPCODE_NUMERIC_PAIR;
+				opcodes.write[numeric_ip + 4] = int(pair);
+				numeric_ip = -1; // Disjoint pairs keep every second instruction executable.
+			} else {
+				numeric_ip = offset;
+				numeric_slot = p_target.address;
+				numeric_op = p_operator;
+			}
+		}
+#endif
 
 		// Gather specific operator.
 		Variant::ValidatedOperatorEvaluator op_func = Variant::get_validated_operator_evaluator(p_operator, p_left_operand.type.builtin_type, p_right_operand.type.builtin_type);

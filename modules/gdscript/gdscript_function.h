@@ -176,6 +176,19 @@ public:
 	// marker to ArrayStorage, which only accepts arithmetic operations.
 	static constexpr int ARRAY_PUBLISH_POSITION = -1;
 
+	// A pair occupies two five-word validated instructions. Only the
+	// first opcode and its evaluator index are replaced.
+	enum class NumericPair {
+		NONE,
+		ADD_AND,
+		AND_ADD,
+		MUL_ADD,
+		ADD_MUL,
+		ADD_ADD,
+		FLOAT_MUL_ADD,
+		FLOAT_ADD_MUL,
+	};
+
 	enum Opcode {
 		OPCODE_OPERATOR,
 		OPCODE_OPERATOR_VALIDATED,
@@ -349,6 +362,7 @@ public:
 		OPCODE_BREAKPOINT,
 		OPCODE_LINE,
 		OPCODE_OPERATOR_VALIDATED_ASSIGN,
+		OPCODE_NUMERIC_PAIR,
 		OPCODE_END
 	};
 

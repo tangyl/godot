@@ -653,6 +653,7 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_BREAKPOINT, \
 		&&OPCODE_LINE, \
 		&&OPCODE_OPERATOR_VALIDATED_ASSIGN, \
+		&&OPCODE_NUMERIC_PAIR, \
 		&&OPCODE_END \
 	}; \
 	static_assert(std_size(switch_table_ops) == (OPCODE_END + 1), "Opcodes in jump table aren't the same as opcodes in enum.");
@@ -1180,6 +1181,62 @@ static _FORCE_INLINE_ void initialize_value_argument(Variant *p_dst, const Varia
 	VariantInternalAccessor<T>::set(p_dst, VariantInternalAccessor<T>::get(p_src));
 }
 
+// The compiler emits pairs only for two consecutive validated operations
+// sharing a typed numeric temporary. Their address words remain untouched.
+static _FORCE_INLINE_ int execute_numeric_pair(Variant **p_bases, const int *p_code) {
+	using Function = GDScriptFunction;
+	using Pair = Function::NumericPair;
+	const auto slot = [p_bases](int p_address) -> Variant * {
+		return p_bases[(p_address & Function::ADDR_TYPE_MASK) >> Function::ADDR_BITS] + (p_address & Function::ADDR_MASK);
+	};
+
+	const Pair pair = Pair(p_code[4]);
+	const Variant *a = slot(p_code[1]);
+	const Variant *b = slot(p_code[2]);
+	Variant *mid = slot(p_code[3]);
+	// The dependent operand can be on either side. Read the remaining
+	// value only after writing mid, since both inputs may refer to it.
+	const bool left = p_code[6] == p_code[3];
+	const Variant *c = slot(left ? p_code[7] : p_code[6]);
+	Variant *dst = slot(p_code[8]);
+
+	if (pair == Pair::FLOAT_MUL_ADD || pair == Pair::FLOAT_ADD_MUL) {
+		const double x = *VariantInternal::get_float(a);
+		const double y = *VariantInternal::get_float(b);
+		const bool multiply_first = pair == Pair::FLOAT_MUL_ADD;
+		// Preserve the stock evaluator's NaN payload choice. The original
+		// second operator remains independently executable.
+		if (unlikely(!Math::is_finite(x) || !Math::is_finite(y) || (c != mid && !Math::is_finite(*VariantInternal::get_float(c))))) {
+			const Variant::Operator op = multiply_first ? Variant::OP_MULTIPLY : Variant::OP_ADD;
+			Variant::get_validated_operator_evaluator(op, Variant::FLOAT, Variant::FLOAT)(a, b, mid);
+			return 5;
+		}
+		// Keep both binary64 rounding points even with FMA contraction.
+		const volatile double rounded = multiply_first ? x * y : x + y;
+		const double first = rounded;
+		*VariantInternal::get_float(mid) = first;
+		const double other = *VariantInternal::get_float(c);
+		const double lhs = left ? first : other;
+		const double rhs = left ? other : first;
+		*VariantInternal::get_float(dst) = multiply_first ? lhs + rhs : lhs * rhs;
+	} else {
+		// Match the low 64 bits without signed overflow.
+		const uint64_t x = *VariantInternal::get_int(a);
+		const uint64_t y = *VariantInternal::get_int(b);
+		const uint64_t first = pair == Pair::MUL_ADD ? x * y : (pair == Pair::AND_ADD ? x & y : x + y);
+		*VariantInternal::get_int(mid) = int64_t(first);
+		const uint64_t other = *VariantInternal::get_int(c);
+		const uint64_t result = pair == Pair::ADD_MUL ? first * other : (pair == Pair::ADD_AND ? first & other : first + other);
+		*VariantInternal::get_int(dst) = int64_t(result);
+	}
+
+	if (p_code[5] == Function::OPCODE_OPERATOR_VALIDATED_ASSIGN) {
+		copy_validated_result(slot(p_code[11]), dst);
+		return 13;
+	}
+	return 10;
+}
+
 Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_args, int p_argcount, Callable::CallError &r_err, CallState *p_state) {
 	GodotProfileZoneScript(this, source, name, name, _initial_line);
 
@@ -1611,6 +1668,12 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				GET_VARIANT_PTR(target, 0);
 				copy_validated_result(target, dst);
 				ip += 3;
+			}
+			DISPATCH_OPCODE;
+
+			OPCODE(OPCODE_NUMERIC_PAIR) {
+				CHECK_SPACE(10);
+				ip += execute_numeric_pair(variant_addresses, _code_ptr + ip);
 			}
 			DISPATCH_OPCODE;
 
