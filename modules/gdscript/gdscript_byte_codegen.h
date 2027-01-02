@@ -90,6 +90,7 @@ class GDScriptByteCodeGenerator : public GDScriptCodeGenerator {
 
 	Vector<StackSlot> temporaries;
 	List<int> used_temporaries;
+	List<int> scalar_temporaries;
 	HashSet<int> temporaries_pending_clear;
 	RBMap<Variant::Type, List<int>> temporaries_pool;
 
@@ -466,6 +467,9 @@ public:
 	virtual uint32_t add_or_get_name(const StringName &p_name) override;
 	virtual uint32_t add_temporary(const GDScriptDataType &p_type) override;
 	virtual void pop_temporary() override;
+	virtual void swap_scalar_temporaries() override {
+		SWAP(temporaries_pool[Variant::NIL], scalar_temporaries);
+	}
 	virtual void clear_temporaries() override;
 	virtual void clear_address(const Address &p_address) override;
 	virtual bool is_local_dirty(const Address &p_address) const override;

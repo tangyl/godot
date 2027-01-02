@@ -3872,7 +3872,20 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				// empty slots: releasing an old value could change dispatch.
 				GET_VARIANT_PTR(container, 0);
 				GET_VARIANT_PTR(local, 1);
-				if (container->get_type() == Variant::NIL && local->get_type() == Variant::NIL &&
+				if ((_code_ptr[ip + 1] & ADDR_TYPE_MASK) == (ADDR_TYPE_CONSTANT << ADDR_BITS)) {
+					// A class constant requests the object proof. Child scripts are
+					// compiled before the parent. An independently reloaded class
+					// has a newer generation, even if its identity did not change.
+					GDScript *child = Object::cast_to<GDScript>(container->get_validated_object());
+					Object *owner = stack[ADDR_STACK_SELF].get_type() == Variant::OBJECT ? stack[ADDR_STACK_SELF].get_validated_object() : nullptr;
+					if (owner && p_instance && owner->get_script_instance() == p_instance && p_instance->script.ptr() == _script &&
+							local->get_type() == Variant::NIL && call_depth < MAX_CALL_DEPTH && _script->valid &&
+							child && child->valid && child->_owner == _script && !child->get_script_instance() &&
+							child->lookup_generation && child->lookup_generation < _script->lookup_generation) {
+						GDScriptFunction *const *current = _script->member_functions.getptr(name);
+						borrow = current && *current == this;
+					}
+				} else if (container->get_type() == Variant::NIL && local->get_type() == Variant::NIL &&
 						p_instance && call_depth < MAX_CALL_DEPTH && stack[ADDR_STACK_SELF].get_type() == Variant::OBJECT) {
 					Object *owner = stack[ADDR_STACK_SELF].get_validated_object();
 					if (can_call_leaf_directly(owner) && owner->get_script_instance() == p_instance &&
