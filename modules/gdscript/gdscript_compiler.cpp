@@ -2818,15 +2818,29 @@ struct ScalarAggregate {
 				Variant::get_operator_return_type(op, target, source) == target;
 	}
 
-	bool analyze(const Parser::VariableNode *p_local, const Parser::SuiteNode *p_block, int p_next) {
-		local = p_local;
-		if (p_local->use_conversion_assign || int(p_block->statements.size()) - p_next > 8 || !collect(p_local->initializer)) {
+	// The same typed snapshots stay live across both arms and the join.
+	// Check even a cold branch before committing any substitution. Bound
+	// the full traversal as well as the length of each individual suite.
+	bool scan(const Parser::SuiteNode *p_block, int p_next, int p_depth, int &r_budget) {
+		const int count = int(p_block->statements.size()) - p_next;
+		if (p_depth > 4 || count > 8 || count > r_budget) {
 			return false;
 		}
+		r_budget -= count;
 		for (int i = p_next; i < int(p_block->statements.size()); i++) {
 			const Node *statement = p_block->statements[i];
 			const Expr *value = nullptr;
 			switch (statement->type) {
+				case Node::IF: {
+					const auto *branch = static_cast<const Parser::IfNode *>(statement);
+					if (!visit(branch->condition) || !scan(branch->true_block, 0, p_depth + 1, r_budget) ||
+							(branch->false_block && !scan(branch->false_block, 0, p_depth + 1, r_budget))) {
+						return false;
+					}
+					continue;
+				}
+				case Node::PASS:
+					continue;
 				case Node::VARIABLE: {
 					value = static_cast<const Parser::VariableNode *>(statement)->initializer;
 					if (value && (value->type == Node::ARRAY || value->type == Node::DICTIONARY)) {
@@ -2862,7 +2876,14 @@ struct ScalarAggregate {
 				return false;
 			}
 		}
-		return !accesses.is_empty();
+		return true;
+	}
+
+	bool analyze(const Parser::VariableNode *p_local, const Parser::SuiteNode *p_block, int p_next) {
+		local = p_local;
+		int budget = 24;
+		return !p_local->use_conversion_assign && collect(p_local->initializer) &&
+				scan(p_block, p_next, 0, budget) && !accesses.is_empty();
 	}
 };
 } // namespace
