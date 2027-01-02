@@ -224,10 +224,29 @@ int PositionSegments::fallback(Variant *p_stack, const int *p_begin, int p_rejec
 	*VariantInternal::get_int(iterator_slot) = next;
 	return range ? 7 : 5;
 }
+#endif // !DEBUG_ENABLED && !TOOLS_ENABLED && !_3D_DISABLED
 
+#ifdef GDSCRIPT_CALL_SITE_CACHE
+// A native subclass or an extension can replace the binding. Only bypass
+// ClassDB for the exact native type and a known script implementation.
+static _FORCE_INLINE_ Node2D *get_exact_node_2d(Object *p_object) {
+	if (&p_object->get_gdtype() != &Node2D::get_gdtype_static()) {
+		return nullptr;
+	}
+	Node2D *node = static_cast<Node2D *>(p_object);
+	if (node->has_extension_instance()) {
+		return nullptr;
+	}
+	ScriptInstance *instance = node->get_script_instance();
+	return (!instance || typeid(*instance) == typeid(GDScriptInstance)) ? node : nullptr;
+}
+#endif
+
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && (!defined(_3D_DISABLED) || defined(GDSCRIPT_CALL_SITE_CACHE))
 // Named accesses must offer scripts the same interception as Object::get/set.
 // Keep temporary Variants out of the computed-goto dispatch scope.
-static _FORCE_INLINE_ Variant get_node_position(Node3D *p_node, const StringName &p_name) {
+template <typename T>
+static _FORCE_INLINE_ Variant get_node_position(T *p_node, const StringName &p_name) {
 	Variant ret;
 	if (ScriptInstance *instance = p_node->get_script_instance()) {
 		if (instance->get(p_name, ret)) {
@@ -237,17 +256,33 @@ static _FORCE_INLINE_ Variant get_node_position(Node3D *p_node, const StringName
 	return p_node->get_position();
 }
 
-static _FORCE_INLINE_ void set_node_position(Node3D *p_node, const StringName &p_name, const Variant &p_value) {
+template <typename T>
+static _FORCE_INLINE_ void set_node_position(T *p_node, const StringName &p_name, const Variant &p_value) {
 	ScriptInstance *instance = p_node->get_script_instance();
 	if (instance && instance->set(p_name, p_value)) {
 		return;
 	}
 	// A script callback can modify the RHS if it aliases a member slot.
-	if (unlikely(p_value.get_type() != Variant::VECTOR3)) {
+	using V = decltype(p_node->get_position());
+	if (unlikely(p_value.get_type() != GetTypeInfo<V>::VARIANT_TYPE)) {
 		ClassDB::set_property(p_node, p_name, p_value);
 		return;
 	}
-	p_node->set_position(*VariantInternal::get_vector3(&p_value));
+	p_node->set_position(VariantInternalAccessor<V>::get(&p_value));
+}
+
+static _FORCE_INLINE_ Variant get_object_position(Object *p_object, const StringName &p_name) {
+#ifdef GDSCRIPT_CALL_SITE_CACHE
+	if (Node2D *node = get_exact_node_2d(p_object)) {
+		return get_node_position(node, p_name);
+	}
+#endif
+#ifndef _3D_DISABLED
+	if (Node3D *node = get_exact_node_3d(p_object)) {
+		return get_node_position(node, p_name);
+	}
+#endif
+	return p_object->get(p_name);
 }
 #endif
 
@@ -2094,6 +2129,20 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 				GD_ERR_BREAK(indexname < 0 || indexname >= _global_names_count);
 				const StringName *index = &_global_names_ptr[indexname];
+#ifdef GDSCRIPT_CALL_SITE_CACHE
+				if (*index == CoreStringName(position) && value->get_type() == Variant::VECTOR2) {
+					if (Object *object = dst->get_validated_object()) {
+						if (Node2D *node = get_exact_node_2d(object)) {
+							set_node_position(node, *index, *value);
+						} else {
+							bool accepted;
+							object->set(*index, *value, &accepted);
+						}
+						ip += 4;
+						DISPATCH_OPCODE;
+					}
+				}
+#endif
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(_3D_DISABLED)
 				if (*index == CoreStringName(position) && value->get_type() == Variant::VECTOR3) {
 					if (Object *object = dst->get_validated_object()) {
@@ -2161,16 +2210,10 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 				GD_ERR_BREAK(indexname < 0 || indexname >= _global_names_count);
 				const StringName *index = &_global_names_ptr[indexname];
-#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(_3D_DISABLED)
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && (!defined(_3D_DISABLED) || defined(GDSCRIPT_CALL_SITE_CACHE))
 				if (*index == CoreStringName(position)) {
 					if (Object *object = src->get_validated_object()) {
-						if (Node3D *node = get_exact_node_3d(object)) {
-							*dst = get_node_position(node, *index);
-						} else {
-							// Reuse the validated object for the normal named access.
-							bool accepted;
-							*dst = object->get(*index, &accepted);
-						}
+						*dst = get_object_position(object, *index);
 						ip += 4;
 						DISPATCH_OPCODE;
 					}

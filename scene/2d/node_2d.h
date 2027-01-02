@@ -90,6 +90,7 @@ public:
 	void apply_scale(const Size2 &p_amount);
 
 	Point2 get_position() const;
+	_FORCE_INLINE_ bool has_extension_instance() const { return _get_extension() != nullptr; }
 	real_t get_rotation() const;
 	real_t get_rotation_degrees() const;
 	real_t get_skew() const;
