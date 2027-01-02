@@ -2965,6 +2965,9 @@ struct ScalarAggregate {
 	// use. That path then uses ordinary operations, including aliasing.
 	LocalVector<const Node *> materialize;
 	bool allow_partial = false;
+	// Only sites that may reach the next statement invalidate snapshots
+	// after a join. Keep all sites, including terminal ones, for emission.
+	uint32_t joining_sites = 0;
 
 	bool scan_statement(const Node *statement, int p_depth, int &r_budget) {
 		const Expr *value = nullptr;
@@ -2977,6 +2980,9 @@ struct ScalarAggregate {
 				}
 				return true;
 			}
+			case Node::BREAK:
+			case Node::CONTINUE:
+				return allow_partial; // No container reference to materialize.
 			case Node::PASS:
 				return true;
 			case Node::VARIABLE: {
@@ -3012,6 +3018,9 @@ struct ScalarAggregate {
 				break;
 			case Node::RETURN:
 				value = static_cast<const Parser::ReturnNode *>(statement)->return_value;
+				if (!value && allow_partial) {
+					return true;
+				}
 				break;
 			default:
 				return false;
@@ -3030,6 +3039,7 @@ struct ScalarAggregate {
 			const Node *statement = p_block->statements[i];
 			const uint32_t old_reads = accesses.size();
 			const uint32_t old_sites = materialize.size();
+			const uint32_t old_joining = joining_sites;
 			if (!scan_statement(statement, p_depth, r_budget)) {
 				if (!allow_partial || p_depth == 0 || joined) {
 					return false;
@@ -3039,6 +3049,18 @@ struct ScalarAggregate {
 				accesses.resize(old_reads);
 				materialize.resize(old_sites);
 				materialize.push_back(statement);
+				joining_sites = old_joining;
+				// Only IF suites are traversed recursively. An unconditional
+				// exit here leaves the declaring suite or its current iteration.
+				if (statement->type != Node::RETURN) {
+					if (i + 1 < int(p_block->statements.size())) {
+						const auto next = p_block->statements[i + 1]->type;
+						if (next == Node::RETURN || next == Node::BREAK || next == Node::CONTINUE) {
+							return true;
+						}
+					}
+					joining_sites++;
+				}
 				return true;
 			}
 			// An alias may have mutated the real container on just one
@@ -3046,7 +3068,7 @@ struct ScalarAggregate {
 			if (joined && (old_reads != accesses.size() || old_sites != materialize.size())) {
 				return false;
 			}
-			joined = joined || old_sites != materialize.size();
+			joined = joined || old_joining != joining_sites;
 		}
 		return true;
 	}
