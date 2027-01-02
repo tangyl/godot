@@ -43,7 +43,10 @@ class Variant;
 // A bounded read of ObjectDB, not an ownership or lifetime guarantee.
 // Callers must independently ensure that objects cannot be freed while used.
 namespace ObjectDBBatch {
-bool validate_non_ref_objects(const Variant *p_values, int p_count);
+// On success, an optional output counts consecutive cached position
+// setters at the front of the span. Only request it on the main thread
+// outside process groups. A cache miss does not stop identity checks.
+bool validate_non_ref_objects(const Variant *p_values, int p_count, int *r_position_prefix = nullptr);
 
 // A positive flag belongs to a live ObjectDB slot. It can only be used
 // after checking the Variant's generation and pointer against that slot.

@@ -136,10 +136,13 @@ static _NO_INLINE_ bool publish_node_positions(Variant &p_targets, Variant &p_so
 	// array at each rejection would repeatedly check the same tail.
 	for (int first = p_start; first < limit;) {
 		const int end = first + MIN(256, limit - first);
-		if (!ObjectDBBatch::validate_non_ref_objects(targets.ptr() + first, end - first)) {
+		// Do not walk an already validated hot prefix a second time.
+		// Group access is caller-dependent, so always check those nodes.
+		int cached = 0;
+		if (!ObjectDBBatch::validate_non_ref_objects(targets.ptr() + first, end - first, grouped ? nullptr : &cached)) {
 			return false;
 		}
-		for (int i = first; i < end; i++) {
+		for (int i = first + cached; i < end; i++) {
 			if (!can_publish_position(targets[i], node_type, grouped)) {
 				if (!p_start) {
 					hint = { key, i };
