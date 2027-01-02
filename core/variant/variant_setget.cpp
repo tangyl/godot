@@ -290,7 +290,22 @@ Variant Variant::get_named(const StringName &p_member, bool &r_valid) const {
 			}
 		} break;
 		case Variant::DICTIONARY: {
-			const Variant *v = VariantInternalAccessor<Dictionary>::get(this).getptr(p_member);
+			const Dictionary &dict = VariantInternalAccessor<Dictionary>::get(this);
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+			// A named lookup normally boxes the StringName and hashes it.
+			// For tiny records, compare the existing keys in place instead.
+			// Typed keys still require Dictionary's conversion rules.
+			if (dict.size() <= 2 && !dict.is_typed_key()) {
+				for (const KeyValue<Variant, Variant> &entry : dict) {
+					if ((entry.key.get_type() == STRING_NAME && *VariantInternal::get_string_name(&entry.key) == p_member) ||
+							(entry.key.get_type() == STRING && *VariantInternal::get_string(&entry.key) == p_member)) {
+						r_valid = true;
+						return entry.value;
+					}
+				}
+			}
+#endif
+			const Variant *v = dict.getptr(p_member);
 			if (v) {
 				r_valid = true;
 				return *v;
