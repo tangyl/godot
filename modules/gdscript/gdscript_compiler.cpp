@@ -1474,6 +1474,13 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 			const GDScriptParser::SubscriptNode *subscript = static_cast<const GDScriptParser::SubscriptNode *>(p_expression);
 			GDScriptCodeGenerator::Address result = codegen.add_temporary(_gdtype_from_datatype(subscript->get_datatype(), codegen.script));
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+			if (const auto *snapshot = codegen.scalar_reads.getptr(subscript)) {
+				// Keep the original expression type and temporary lifetime.
+				gen->write_assign(result, *snapshot);
+				return result;
+			}
+#endif
 			GDScriptCodeGenerator::Address base = _parse_expression(codegen, r_error, subscript->base);
 			if (r_error) {
 				return GDScriptCodeGenerator::Address();
@@ -2596,9 +2603,207 @@ void GDScriptCompiler::_clear_block_locals(CodeGen &codegen, const List<GDScript
 	}
 }
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+namespace {
+// A block-local escape proof. Do not speculate on aliases or recover the
+// aggregate at runtime. Reject an unfamiliar use anywhere in the suffix.
+struct ScalarAggregate {
+	using Parser = GDScriptParser;
+	using Node = Parser::Node;
+	using Expr = Parser::ExpressionNode;
+	using Id = Parser::IdentifierNode;
+	const Parser::VariableNode *local = nullptr;
+	LocalVector<const Expr *> values;
+	LocalVector<StringName> keys;
+	struct Read {
+		const Parser::SubscriptNode *site;
+		int index;
+	};
+	LocalVector<Read> reads;
+
+	// Only snapshot non-owning scalar values. In particular, keeping a
+	// RefCounted alive until a different instruction would be observable.
+	static bool is_scalar(const Expr *p_expr) {
+		const Parser::DataType &type = p_expr->get_datatype();
+		if (type.kind != Parser::DataType::BUILTIN || !type.is_hard_type() || type.is_meta_type || type.is_coroutine) {
+			return false;
+		}
+		switch (type.builtin_type) {
+			case Variant::BOOL:
+			case Variant::INT:
+			case Variant::FLOAT:
+			case Variant::VECTOR2:
+			case Variant::VECTOR2I:
+			case Variant::VECTOR3I:
+			case Variant::VECTOR3:
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	static bool constant_key(const Expr *p_expr, StringName &r_key) {
+		if (!p_expr->is_constant || (p_expr->reduced_value.get_type() != Variant::STRING && p_expr->reduced_value.get_type() != Variant::STRING_NAME)) {
+			return false;
+		}
+		r_key = p_expr->reduced_value.operator StringName();
+		return !r_key.is_empty() && String(r_key) == String(p_expr->reduced_value);
+	}
+
+	bool collect(const Expr *p_literal) {
+		if (p_literal->is_constant || p_literal->get_datatype().has_container_element_types()) {
+			return false;
+		}
+		if (p_literal->type == Node::ARRAY) {
+			const auto *array = static_cast<const Parser::ArrayNode *>(p_literal);
+			if (array->elements.size() > 8) {
+				return false;
+			}
+			for (const Expr *element : array->elements) {
+				values.push_back(element);
+			}
+		} else if (p_literal->type == Node::DICTIONARY) {
+			const auto *dictionary = static_cast<const Parser::DictionaryNode *>(p_literal);
+			if (dictionary->elements.size() > 8) {
+				return false;
+			}
+			for (const auto &entry : dictionary->elements) {
+				StringName key;
+				if (dictionary->style == Parser::DictionaryNode::LUA_TABLE) {
+					key = entry.key->reduced_value.operator StringName();
+				} else if (!constant_key(entry.key, key)) {
+					return false;
+				}
+				if (key.is_empty() || keys.has(key)) {
+					return false;
+				}
+				keys.push_back(key);
+				values.push_back(entry.value);
+			}
+		} else {
+			return false;
+		}
+		for (const Expr *value : values) {
+			if (!is_scalar(value) || !visit(value, true)) {
+				return false;
+			}
+		}
+		return !values.is_empty();
+	}
+
+	bool read(const Parser::SubscriptNode *p_site) {
+		if (p_site->base->type != Node::IDENTIFIER) {
+			return false;
+		}
+		const auto *base = static_cast<const Id *>(p_site->base);
+		if (base->name != local->identifier->name) {
+			// Reading a different local through a constant key cannot expose
+			// this aggregate. It may have its own independent escape proof.
+			return base->source == Id::LOCAL_VARIABLE && (p_site->is_attribute || p_site->index->is_constant);
+		}
+		if (base->source != Id::LOCAL_VARIABLE || base->variable_source != local) {
+			return false;
+		}
+		int64_t index = -1;
+		if (keys.is_empty()) {
+			if (p_site->is_attribute || !p_site->index->is_constant || p_site->index->reduced_value.get_type() != Variant::INT) {
+				return false;
+			}
+			index = p_site->index->reduced_value;
+			if (index < 0) {
+				index += int64_t(values.size());
+			}
+		} else {
+			StringName key;
+			if (p_site->is_attribute) {
+				key = p_site->attribute->name;
+			} else if (!constant_key(p_site->index, key)) {
+				return false;
+			}
+			index = keys.find(key);
+		}
+		if (index < 0 || index >= int64_t(values.size())) {
+			return false;
+		}
+		reads.push_back(Read{ p_site, int(index) });
+		return true;
+	}
+
+	bool visit(const Expr *p_expr, bool p_input = false, int p_depth = 0) {
+		if (!p_expr || p_depth > 32) {
+			return false;
+		}
+		if (p_expr->is_constant) {
+			return true;
+		}
+		switch (p_expr->type) {
+			case Node::IDENTIFIER: {
+				const auto *id = static_cast<const Id *>(p_expr);
+				return id->name != local->identifier->name && (!p_input || id->source == Id::LOCAL_VARIABLE || id->source == Id::LOCAL_ITERATOR || id->source == Id::FUNCTION_PARAMETER);
+			}
+			case Node::UNARY_OPERATOR:
+				return visit(static_cast<const Parser::UnaryOpNode *>(p_expr)->operand, p_input, p_depth + 1);
+			case Node::BINARY_OPERATOR: {
+				const auto *op = static_cast<const Parser::BinaryOpNode *>(p_expr);
+				return visit(op->left_operand, p_input, p_depth + 1) && visit(op->right_operand, p_input, p_depth + 1);
+			}
+			case Node::SUBSCRIPT:
+				return !p_input && read(static_cast<const Parser::SubscriptNode *>(p_expr));
+			default:
+				return false;
+		}
+	}
+
+	bool analyze(const Parser::VariableNode *p_local, const Parser::SuiteNode *p_block, int p_next) {
+		local = p_local;
+		if (p_local->use_conversion_assign || int(p_block->statements.size()) - p_next > 8 || !collect(p_local->initializer)) {
+			return false;
+		}
+		for (int i = p_next; i < int(p_block->statements.size()); i++) {
+			const Node *statement = p_block->statements[i];
+			const Expr *value = nullptr;
+			switch (statement->type) {
+				case Node::VARIABLE: {
+					value = static_cast<const Parser::VariableNode *>(statement)->initializer;
+					if (value && (value->type == Node::ARRAY || value->type == Node::DICTIONARY)) {
+						// A second literal must be entirely independent of this one.
+						ScalarAggregate other;
+						other.local = local;
+						if (!other.collect(value)) {
+							return false;
+						}
+						continue;
+					}
+				} break;
+				case Node::ASSIGNMENT: {
+					const auto *assign = static_cast<const Parser::AssignmentNode *>(statement);
+					if (assign->assignee->type != Node::IDENTIFIER || !visit(assign->assignee)) {
+						return false;
+					}
+					value = assign->assigned_value;
+				} break;
+				case Node::RETURN:
+					value = static_cast<const Parser::ReturnNode *>(statement)->return_value;
+					break;
+				default:
+					return false;
+			}
+			if (!visit(value)) {
+				return false;
+			}
+		}
+		return !reads.is_empty();
+	}
+};
+} // namespace
+#endif
+
 Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::SuiteNode *p_block, bool p_add_locals, bool p_clear_locals) {
 	Error err = OK;
 	GDScriptCodeGenerator *gen = codegen.generator;
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	int scalar_slots = 0;
+#endif
 	List<GDScriptCodeGenerator::Address> block_locals;
 
 	gen->clear_temporaries();
@@ -2940,6 +3145,52 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 				GDScriptCodeGenerator::Address local = codegen.locals[lv->identifier->name];
 				GDScriptDataType local_type = _gdtype_from_datatype(lv->get_datatype(), codegen.script);
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+				if (lv->initializer && (lv->initializer->type == GDScriptParser::Node::ARRAY || lv->initializer->type == GDScriptParser::Node::DICTIONARY) &&
+						(local_type.kind == GDScriptDataType::VARIANT || (local_type.kind == GDScriptDataType::BUILTIN &&
+								local_type.builtin_type == (lv->initializer->type == GDScriptParser::Node::ARRAY ? Variant::ARRAY : Variant::DICTIONARY))) &&
+						!local_type.has_container_element_types()) {
+					GDScriptLanguage *language = GDScriptLanguage::get_singleton();
+					ScalarAggregate aggregate;
+					if (!language->should_track_call_stack() && !language->should_track_locals() && aggregate.analyze(lv, p_block, i + 1)) {
+						// Pin snapshots below expression temporaries for the remainder of
+						// the suite. Never substitute a mutable source address at a read.
+						using Address = GDScriptCodeGenerator::Address;
+						LocalVector<Address> snapshots;
+						LocalVector<Address> sources;
+						for (const auto *element : aggregate.values) {
+							snapshots.push_back(codegen.add_temporary(_gdtype_from_datatype(element->get_datatype(), codegen.script)));
+							scalar_slots++;
+						}
+						// Keep the original container result slot in the reference
+						// pool's FIFO order. Skipping it can reorder destructors of
+						// unrelated getter results on a later return.
+						const Address container = codegen.add_temporary();
+						for (const auto *element : aggregate.values) {
+							sources.push_back(_parse_expression(codegen, err, element));
+							if (err) {
+								return err;
+							}
+						}
+						for (uint32_t j = 0; j < sources.size(); j++) {
+							gen->write_assign(snapshots[j], sources[j]);
+						}
+						for (const Address &source : sources) {
+							if (source.mode == Address::TEMPORARY) {
+								gen->pop_temporary();
+							}
+						}
+						// Either recycled slot may still own an object.
+						gen->write_assign_null(container);
+						gen->write_assign_null(local);
+						gen->pop_temporary();
+						for (const auto &read : aggregate.reads) {
+							codegen.scalar_reads.insert(read.site, snapshots[read.index]);
+						}
+						break;
+					}
+				}
+#endif
 				bool initialized = false;
 				if (lv->initializer != nullptr) {
 					GDScriptCodeGenerator::Address src_address = _parse_expression(codegen, err, lv->initializer);
@@ -3000,6 +3251,12 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 		gen->clear_temporaries();
 	}
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	while (scalar_slots > 0) {
+		gen->pop_temporary();
+		scalar_slots--;
+	}
+#endif
 	if (p_add_locals && p_clear_locals) {
 		_clear_block_locals(codegen, block_locals);
 	}
