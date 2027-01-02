@@ -1323,17 +1323,21 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 	// property, ahead of native bindings and extension hooks. Only bypass
 	// that path for a declared plain field of the exact implementation.
 	struct PlainField {
-		static _FORCE_INLINE_ bool transfer(Object *p_object, const StringName &p_name, Variant *p_value, bool p_write) {
+		static _FORCE_INLINE_ GDScriptInstance *receiver(Object *p_object) {
 			ScriptInstance *si = p_object->get_script_instance();
 			if (!si || typeid(*si) != typeid(GDScriptInstance)) {
-				return false;
+				return nullptr;
 			}
 			GDScriptInstance *instance = static_cast<GDScriptInstance *>(si);
 			GDScript *cls = instance->script.ptr();
 			if (!cls || !cls->valid || !cls->lookup_generation) {
-				return false;
+				return nullptr;
 			}
+			return instance;
+		}
 
+		static _FORCE_INLINE_ int lookup(GDScriptInstance *instance, const StringName &p_name) {
+			GDScript *cls = instance->script.ptr();
 			// Cache only metadata. A reload changes the generation. The
 			// instance and its storage are obtained anew on every access.
 			struct Entry {
@@ -1361,17 +1365,100 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 			const int slot = entry.slot;
 			if (unlikely(slot < 0 || uint64_t(slot) >= uint64_t(instance->members.size()))) {
-				return false;
+				return -1;
 			}
 			const Variant &field = instance->members[slot];
 			// An untyped field may change between any two accesses.
 			const Variant::Type type = field.get_type();
 			if (unlikely(entry.type != Variant::NIL && entry.type != type)) {
-				return false;
+				return -1;
 			}
 			if (type != Variant::INT && type != Variant::FLOAT && type != Variant::VECTOR2 && type != Variant::VECTOR3 && type != Variant::BOOL) {
+				return -1;
+			}
+			return slot;
+		}
+
+		// Two reads into int locals, optionally adjusting the first by an int.
+		// Verify the complete fall-through sequence before touching either
+		// destination. All branch targets and the slow path stay intact.
+		static _NO_INLINE_ int read_pair(Object *p_object, const int *p_code, int p_remaining, const StringName *p_names, Variant *p_stack) {
+			constexpr int op_words = 7 + sizeof(Variant::ValidatedOperatorEvaluator) / sizeof(int);
+			static_assert(ADDR_TYPE_STACK == 0);
+			const bool arithmetic = p_code[4] == OPCODE_OPERATOR;
+			const int *assign = p_code + 4;
+			uint64_t delta = 0;
+			if (arithmetic) {
+				// The original handler must still populate the operator cache.
+				if (p_remaining < 22 + op_words || p_code[9] != ((Variant::INT << 8) | Variant::INT) ||
+						p_code[5] != p_code[2] ||
+						(p_code[8] != Variant::OP_ADD && p_code[8] != Variant::OP_SUBTRACT) ||
+						(p_code[6] & ADDR_TYPE_MASK) || p_stack[p_code[6]].get_type() != Variant::INT) {
+					return 0;
+				}
+				delta = *VariantInternal::get_int(&p_stack[p_code[6]]);
+				if (p_code[8] == Variant::OP_SUBTRACT) {
+					delta = -delta;
+				}
+				assign += op_words;
+			}
+			// The first typed assignment clears the intermediate read
+			// and, for arithmetic, the operator result as well.
+			const int *next = assign + (arithmetic ? 8 : 6);
+			if (assign[0] != OPCODE_ASSIGN_TYPED_BUILTIN || assign[3] != Variant::INT ||
+					assign[4] != OPCODE_ASSIGN_NULL || (arithmetic && assign[6] != OPCODE_ASSIGN_NULL) ||
+					next[0] != OPCODE_GET_NAMED || next[1] != p_code[1] ||
+					next[4] != OPCODE_ASSIGN_TYPED_BUILTIN || next[6] != next[2] || next[7] != Variant::INT ||
+					next[8] != OPCODE_ASSIGN_NULL || next[9] != next[2]) {
+				return 0;
+			}
+			const int first = p_code[2];
+			const int result = arithmetic ? p_code[7] : first;
+			if (assign[2] != result || ((first | result | next[2] | assign[1] | next[5]) & ADDR_TYPE_MASK)) {
+				return 0;
+			}
+			if (arithmetic) {
+				if (!((assign[5] == first && assign[7] == result) || (assign[5] == result && assign[7] == first))) {
+					return 0;
+				}
+			} else if (assign[5] != first) {
+				return 0;
+			}
+			// Cleared scratch slots must already be empty. No assignment or
+			// clear may drop a live reference or re-enter the receiver.
+			Variant &a = p_stack[assign[1]];
+			Variant &b = p_stack[next[5]];
+			if (a.get_type() != Variant::INT || b.get_type() != Variant::INT ||
+					p_stack[first].get_type() != Variant::NIL || p_stack[result].get_type() != Variant::NIL ||
+					p_stack[next[2]].get_type() != Variant::NIL) {
+				return 0;
+			}
+			GDScriptInstance *instance = receiver(p_object);
+			if (!instance) {
+				return 0;
+			}
+			const int left = lookup(instance, p_names[p_code[3]]);
+			const int right = lookup(instance, p_names[next[3]]);
+			if (left < 0 || right < 0 || instance->members[left].get_type() != Variant::INT || instance->members[right].get_type() != Variant::INT) {
+				return 0;
+			}
+			const uint64_t value = *VariantInternal::get_int(&instance->members[left]);
+			*VariantInternal::get_int(&a) = int64_t(value + delta);
+			*VariantInternal::get_int(&b) = *VariantInternal::get_int(&instance->members[right]);
+			return int(next - p_code) + 10;
+		}
+
+		static _FORCE_INLINE_ bool transfer(Object *p_object, const StringName &p_name, Variant *p_value, bool p_write) {
+			GDScriptInstance *instance = receiver(p_object);
+			if (!instance) {
 				return false;
 			}
+			const int slot = lookup(instance, p_name);
+			if (slot < 0) {
+				return false;
+			}
+			const Variant &field = instance->members[slot];
+			const Variant::Type type = field.get_type();
 			if (p_write) {
 				if (p_value->get_type() != type) {
 					return false; // Preserve conversion and error handling.
@@ -2444,6 +2531,14 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 #ifdef GDSCRIPT_CALL_SITE_CACHE
 				if (src->get_type() == Variant::OBJECT) {
 					if (Object *object = src->get_validated_object()) {
+						if (_code_size - ip >= 20 && (_code_ptr[ip + 4] == OPCODE_ASSIGN_TYPED_BUILTIN ||
+								(_code_ptr[ip + 4] == OPCODE_OPERATOR && !(_code_ptr[ip + 6] & ADDR_TYPE_MASK)))) {
+							const int words = PlainField::read_pair(object, _code_ptr + ip, _code_size - ip, _global_names_ptr, stack);
+							if (words) {
+								ip += words;
+								DISPATCH_OPCODE;
+							}
+						}
 						if (!PlainField::transfer(object, *index, dst, false)) {
 							bool accepted;
 							*dst = object->get(*index, &accepted);
