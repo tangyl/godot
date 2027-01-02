@@ -1475,7 +1475,7 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 			GDScriptCodeGenerator::Address result = codegen.add_temporary(_gdtype_from_datatype(subscript->get_datatype(), codegen.script));
 
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
-			if (const auto *snapshot = codegen.scalar_reads.getptr(subscript)) {
+			if (const auto *snapshot = codegen.scalar_accesses.getptr(subscript)) {
 				// Keep the original expression type and temporary lifetime.
 				gen->write_assign(result, *snapshot);
 				return result;
@@ -1840,6 +1840,13 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 				if (!added_in_place && assignment->operation != GDScriptParser::AssignmentNode::OP_NONE) {
 					GDScriptCodeGenerator::Address op_result = codegen.add_temporary(_gdtype_from_datatype(assignment->get_datatype(), codegen.script));
 					GDScriptCodeGenerator::Address value = codegen.add_temporary(_gdtype_from_datatype(subscript->get_datatype(), codegen.script));
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+					// Keep the normal RHS, operation and temporary order. Only
+					// the container access itself changes to a slot copy.
+					if (const auto *slot = codegen.scalar_accesses.getptr(subscript)) {
+						gen->write_assign(value, *slot);
+					} else
+#endif
 					if (subscript->is_attribute) {
 						gen->write_get_named(value, name, prev_base);
 					} else {
@@ -1854,6 +1861,11 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 				}
 
 				// Perform assignment.
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+				if (const auto *slot = codegen.scalar_accesses.getptr(subscript)) {
+					gen->write_assign(*slot, assigned);
+				} else
+#endif
 				if (subscript->is_attribute) {
 					gen->write_set_named(prev_base, name, assigned);
 				} else if (!added_in_place) {
@@ -2615,11 +2627,11 @@ struct ScalarAggregate {
 	const Parser::VariableNode *local = nullptr;
 	LocalVector<const Expr *> values;
 	LocalVector<StringName> keys;
-	struct Read {
+	struct Access {
 		const Parser::SubscriptNode *site;
 		int index;
 	};
-	LocalVector<Read> reads;
+	LocalVector<Access> accesses;
 
 	// Only snapshot non-owning scalar values. In particular, keeping a
 	// RefCounted alive until a different instruction would be observable.
@@ -2691,7 +2703,7 @@ struct ScalarAggregate {
 		return !values.is_empty();
 	}
 
-	bool read(const Parser::SubscriptNode *p_site) {
+	bool access(const Parser::SubscriptNode *p_site, bool p_write = false) {
 		if (p_site->base->type != Node::IDENTIFIER) {
 			return false;
 		}
@@ -2699,7 +2711,7 @@ struct ScalarAggregate {
 		if (base->name != local->identifier->name) {
 			// Reading a different local through a constant key cannot expose
 			// this aggregate. It may have its own independent escape proof.
-			return base->source == Id::LOCAL_VARIABLE && (p_site->is_attribute || p_site->index->is_constant);
+			return !p_write && base->source == Id::LOCAL_VARIABLE && (p_site->is_attribute || p_site->index->is_constant);
 		}
 		if (base->source != Id::LOCAL_VARIABLE || base->variable_source != local) {
 			return false;
@@ -2725,7 +2737,7 @@ struct ScalarAggregate {
 		if (index < 0 || index >= int64_t(values.size())) {
 			return false;
 		}
-		reads.push_back(Read{ p_site, int(index) });
+		accesses.push_back(Access{ p_site, int(index) });
 		return true;
 	}
 
@@ -2748,10 +2760,62 @@ struct ScalarAggregate {
 				return visit(op->left_operand, p_input, p_depth + 1) && visit(op->right_operand, p_input, p_depth + 1);
 			}
 			case Node::SUBSCRIPT:
-				return !p_input && read(static_cast<const Parser::SubscriptNode *>(p_expr));
+				return !p_input && access(static_cast<const Parser::SubscriptNode *>(p_expr));
 			default:
 				return false;
 		}
+	}
+
+	// The snapshot uses the initializer's typed temporary pool. Prove
+	// that every store keeps this type, including a read from another
+	// slot of the same literal. Unknown operands fail the whole proof.
+	Variant::Type stored_type(const Expr *p_expr, int p_depth = 0) const {
+		if (p_depth > 32) {
+			return Variant::NIL;
+		}
+		if (p_expr->is_constant) {
+			return p_expr->reduced_value.get_type();
+		}
+		if (p_expr->type == Node::SUBSCRIPT) {
+			for (const Access &item : accesses) {
+				if (item.site == p_expr) {
+					return values[item.index]->get_datatype().builtin_type;
+				}
+			}
+			return Variant::NIL;
+		}
+		if (p_expr->type == Node::BINARY_OPERATOR) {
+			const auto *op = static_cast<const Parser::BinaryOpNode *>(p_expr);
+			if (op->variant_op != Variant::OP_ADD && op->variant_op != Variant::OP_SUBTRACT && op->variant_op != Variant::OP_MULTIPLY &&
+					op->variant_op != Variant::OP_BIT_AND && op->variant_op != Variant::OP_BIT_OR && op->variant_op != Variant::OP_BIT_XOR) {
+				return Variant::NIL;
+			}
+			const Variant::Type left = stored_type(op->left_operand, p_depth + 1);
+			const Variant::Type right = stored_type(op->right_operand, p_depth + 1);
+			if (left == Variant::NIL || right == Variant::NIL) {
+				return Variant::NIL;
+			}
+			return Variant::get_operator_return_type(op->variant_op, left, right);
+		}
+		return is_scalar(p_expr) ? p_expr->get_datatype().builtin_type : Variant::NIL;
+	}
+
+	bool store(const Parser::AssignmentNode *p_assignment) {
+		if (p_assignment->use_conversion_assign || !visit(p_assignment->assigned_value) ||
+				!access(static_cast<const Parser::SubscriptNode *>(p_assignment->assignee), true)) {
+			return false;
+		}
+		const Variant::Type target = values[accesses[accesses.size() - 1].index]->get_datatype().builtin_type;
+		const Variant::Type source = stored_type(p_assignment->assigned_value);
+		if (source == Variant::NIL) {
+			return false;
+		}
+		if (p_assignment->operation == Parser::AssignmentNode::OP_NONE) {
+			return source == target;
+		}
+		const Variant::Operator op = p_assignment->variant_op;
+		return (op == Variant::OP_ADD || op == Variant::OP_SUBTRACT || op == Variant::OP_MULTIPLY) &&
+				Variant::get_operator_return_type(op, target, source) == target;
 	}
 
 	bool analyze(const Parser::VariableNode *p_local, const Parser::SuiteNode *p_block, int p_next) {
@@ -2777,6 +2841,12 @@ struct ScalarAggregate {
 				} break;
 				case Node::ASSIGNMENT: {
 					const auto *assign = static_cast<const Parser::AssignmentNode *>(statement);
+					if (assign->assignee->type == Node::SUBSCRIPT) {
+						if (!store(assign)) {
+							return false;
+						}
+						continue;
+					}
 					if (assign->assignee->type != Node::IDENTIFIER || !visit(assign->assignee)) {
 						return false;
 					}
@@ -2792,7 +2862,7 @@ struct ScalarAggregate {
 				return false;
 			}
 		}
-		return !reads.is_empty();
+		return !accesses.is_empty();
 	}
 };
 } // namespace
@@ -3184,8 +3254,8 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 						gen->write_assign_null(container);
 						gen->write_assign_null(local);
 						gen->pop_temporary();
-						for (const auto &read : aggregate.reads) {
-							codegen.scalar_reads.insert(read.site, snapshots[read.index]);
+						for (const auto &item : aggregate.accesses) {
+							codegen.scalar_accesses.insert(item.site, snapshots[item.index]);
 						}
 						break;
 					}
