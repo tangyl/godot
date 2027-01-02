@@ -2762,6 +2762,36 @@ struct ScalarAggregate {
 				const auto *op = static_cast<const Parser::BinaryOpNode *>(p_expr);
 				return visit(op->left_operand, p_input, p_depth + 1) && visit(op->right_operand, p_input, p_depth + 1);
 			}
+			case Node::CALL: {
+				// A call can retain its arguments indefinitely. Prove it cannot
+				// see this local as its receiver, callable or any argument.
+				// Keep the call itself and its usual evaluation order intact.
+				if (p_input) {
+					return false;
+				}
+				const auto *call = static_cast<const Parser::CallNode *>(p_expr);
+				const Expr *receiver = call->callee;
+				if (!receiver || call->is_super) {
+					return false;
+				}
+				if (receiver->type == Node::SUBSCRIPT) {
+					const auto *method = static_cast<const Parser::SubscriptNode *>(receiver);
+					if (!method->is_attribute) {
+						return false;
+					}
+					receiver = method->base;
+				}
+				if (receiver->type != Node::SELF && (receiver->type != Node::IDENTIFIER ||
+						static_cast<const Id *>(receiver)->name == local->identifier->name)) {
+					return false;
+				}
+				for (const Expr *argument : call->arguments) {
+					if (!visit(argument, false, p_depth + 1)) {
+						return false;
+					}
+				}
+				return true;
+			}
 			case Node::SUBSCRIPT:
 				return !p_input && access(static_cast<const Parser::SubscriptNode *>(p_expr));
 			default:
@@ -2778,6 +2808,10 @@ struct ScalarAggregate {
 		}
 		if (p_expr->is_constant) {
 			return p_expr->reduced_value.get_type();
+		}
+		if (p_expr->type == Node::CALL) {
+			// Passing a scalar does not prove the type returned by the call.
+			return Variant::NIL;
 		}
 		if (p_expr->type == Node::SUBSCRIPT) {
 			for (const Access &item : accesses) {
@@ -2869,6 +2903,9 @@ struct ScalarAggregate {
 					}
 					value = assign->assigned_value;
 				} break;
+				case Node::CALL:
+					value = static_cast<const Parser::CallNode *>(statement);
+					break;
 				case Node::RETURN:
 					value = static_cast<const Parser::ReturnNode *>(statement)->return_value;
 					break;
