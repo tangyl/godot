@@ -1178,6 +1178,15 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 
 				incr = 1;
 			} break;
+			case OPCODE_JUMP_IF_NOT_BORROWABLE: {
+				text += "jump-if-not-borrowable ";
+				text += DADDR(1);
+				text += ", ";
+				text += DADDR(2);
+				text += " to ";
+				text += itos(_code_ptr[ip + 3]);
+				incr = 4;
+			} break;
 			case OPCODE_JUMP_IF_SHARED: {
 				text += "jump-if-shared ";
 				text += DADDR(1);

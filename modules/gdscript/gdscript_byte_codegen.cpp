@@ -1687,6 +1687,14 @@ void GDScriptByteCodeGenerator::write_await(const Address &p_target, const Addre
 	append(p_target);
 }
 
+void GDScriptByteCodeGenerator::write_if_borrowable(const Address &p_container, const Address &p_local) {
+	append_opcode(GDScriptFunction::OPCODE_JUMP_IF_NOT_BORROWABLE);
+	append(p_container);
+	append(p_local);
+	if_jmp_addrs.push_back(opcodes.size());
+	append(0);
+}
+
 void GDScriptByteCodeGenerator::write_if(const Address &p_condition) {
 	append_opcode(GDScriptFunction::OPCODE_JUMP_IF_NOT);
 	append(p_condition);

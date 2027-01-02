@@ -504,6 +504,7 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_JUMP_IF, \
 		&&OPCODE_JUMP_IF_NOT, \
 		&&OPCODE_JUMP_TO_DEF_ARGUMENT, \
+		&&OPCODE_JUMP_IF_NOT_BORROWABLE, \
 		&&OPCODE_JUMP_IF_SHARED, \
 		&&OPCODE_RETURN, \
 		&&OPCODE_RETURN_TYPED_BUILTIN, \
@@ -3790,6 +3791,30 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 			OPCODE(OPCODE_JUMP_TO_DEF_ARGUMENT) {
 				CHECK_SPACE(2);
 				ip = _default_arg_ptr[defarg];
+			}
+			DISPATCH_OPCODE;
+
+			OPCODE(OPCODE_JUMP_IF_NOT_BORROWABLE) {
+				CHECK_SPACE(4);
+				bool borrow = false;
+#ifdef GDSCRIPT_DIRECT_LEAF
+				// A recycled slot may still own an object. Only elide writes to
+				// empty slots: releasing an old value could change dispatch.
+				GET_VARIANT_PTR(container, 0);
+				GET_VARIANT_PTR(local, 1);
+				if (container->get_type() == Variant::NIL && local->get_type() == Variant::NIL &&
+						p_instance && call_depth < MAX_CALL_DEPTH && stack[ADDR_STACK_SELF].get_type() == Variant::OBJECT) {
+					Object *owner = stack[ADDR_STACK_SELF].get_validated_object();
+					if (can_call_leaf_directly(owner) && owner->get_script_instance() == p_instance &&
+							p_instance->script.ptr() == _script && _script->valid && _script->lookup_generation) {
+						// Both definitions were analyzed together. Reject derived
+						// receivers and callers suspended across a script reload.
+						GDScriptFunction *const *current = _script->member_functions.getptr(name);
+						borrow = current && *current == this;
+					}
+				}
+#endif
+				ip = borrow ? ip + 4 : _code_ptr[ip + 3];
 			}
 			DISPATCH_OPCODE;
 
