@@ -294,13 +294,17 @@ Variant Variant::get_named(const StringName &p_member, bool &r_valid) const {
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
 			// A named lookup normally boxes the StringName and hashes it.
 			// For tiny records, compare the existing keys in place instead.
-			// Typed keys still require Dictionary's conversion rules.
-			if (dict.size() <= 2 && !dict.is_typed_key()) {
-				for (const KeyValue<Variant, Variant> &entry : dict) {
-					if ((entry.key.get_type() == STRING_NAME && *VariantInternal::get_string_name(&entry.key) == p_member) ||
-							(entry.key.get_type() == STRING && *VariantInternal::get_string(&entry.key) == p_member)) {
-						r_valid = true;
-						return entry.value;
+			// StringName to String is a lossless conversion for named
+			// access. Keep other typed keys and misses on the normal path.
+			if (dict.size() <= 2) {
+				const uint32_t key_type = dict.get_typed_key_builtin();
+				if (key_type == NIL || key_type == STRING || key_type == STRING_NAME) {
+					for (const KeyValue<Variant, Variant> &entry : dict) {
+						if ((entry.key.get_type() == STRING_NAME && *VariantInternal::get_string_name(&entry.key) == p_member) ||
+								(entry.key.get_type() == STRING && *VariantInternal::get_string(&entry.key) == p_member)) {
+							r_valid = true;
+							return entry.value;
+						}
 					}
 				}
 			}
