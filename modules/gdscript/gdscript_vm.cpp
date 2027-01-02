@@ -1318,6 +1318,77 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 	int ip = 0;
 	int line = _initial_line;
 
+#ifdef GDSCRIPT_CALL_SITE_CACHE
+	// Object::get/set offer the script instance the first chance at a
+	// property, ahead of native bindings and extension hooks. Only bypass
+	// that path for a declared plain field of the exact implementation.
+	struct PlainField {
+		static _FORCE_INLINE_ bool transfer(Object *p_object, const StringName &p_name, Variant *p_value, bool p_write) {
+			ScriptInstance *si = p_object->get_script_instance();
+			if (!si || typeid(*si) != typeid(GDScriptInstance)) {
+				return false;
+			}
+			GDScriptInstance *instance = static_cast<GDScriptInstance *>(si);
+			GDScript *cls = instance->script.ptr();
+			if (!cls || !cls->valid || !cls->lookup_generation) {
+				return false;
+			}
+
+			// Cache only metadata. A reload changes the generation. The
+			// instance and its storage are obtained anew on every access.
+			struct Entry {
+				uint64_t generation;
+				const void *name;
+				int slot;
+				Variant::Type type;
+			};
+			static thread_local Entry entries[64] = {};
+			const uint64_t generation = cls->lookup_generation;
+			const void *name_key = p_name.data_unique_pointer();
+			// Give a name slot four lanes for alternating receiver classes.
+			Entry &entry = entries[((uintptr_t(&p_name) / sizeof(StringName)) & 15) * 4 + (generation & 3)];
+			if (unlikely(entry.generation != generation || entry.name != name_key)) {
+				const GDScript::MemberInfo *info = cls->member_indices.getptr(p_name);
+				// A negative entry only sends the access to Object. Never
+				// cache an accessor result or an instance's current value.
+				if (info && !info->setter && !info->getter &&
+						(info->data_type.kind == GDScriptDataType::BUILTIN || !info->data_type.has_type())) {
+					entry = { generation, name_key, info->index, info->data_type.has_type() ? info->data_type.builtin_type : Variant::NIL };
+				} else {
+					entry = { generation, name_key, -1, Variant::NIL };
+				}
+			}
+
+			const int slot = entry.slot;
+			if (unlikely(slot < 0 || uint64_t(slot) >= uint64_t(instance->members.size()))) {
+				return false;
+			}
+			const Variant &field = instance->members[slot];
+			// An untyped field may change between any two accesses.
+			const Variant::Type type = field.get_type();
+			if (unlikely(entry.type != Variant::NIL && entry.type != type)) {
+				return false;
+			}
+			if (type != Variant::INT && type != Variant::FLOAT && type != Variant::VECTOR2 && type != Variant::VECTOR3 && type != Variant::BOOL) {
+				return false;
+			}
+			if (p_write) {
+				if (p_value->get_type() != type) {
+					return false; // Preserve conversion and error handling.
+				}
+				copy_validated_result(&instance->members[slot], p_value);
+			} else if (p_value->get_type() == type) {
+				copy_validated_result(p_value, &field);
+			} else {
+				// Replacing the destination can destroy the receiver or run
+				// user code. Snapshot the field before releasing that value.
+				*p_value = Variant(field);
+			}
+			return true;
+		}
+	};
+#endif
+
 	if (p_state) {
 		// Use existing (supplied) state (awaited).
 		stack = (Variant *)p_state->stack.ptr();
@@ -2292,6 +2363,18 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				}
 #endif
 
+#ifdef GDSCRIPT_CALL_SITE_CACHE
+				if (dst->get_type() == Variant::OBJECT) {
+					if (Object *object = dst->get_validated_object()) {
+						if (!PlainField::transfer(object, *index, value, true)) {
+							bool accepted;
+							object->set(*index, *value, &accepted);
+						}
+						ip += 4;
+						DISPATCH_OPCODE;
+					}
+				}
+#endif
 				bool valid;
 				dst->set_named(*index, *value, valid);
 
@@ -2353,6 +2436,18 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				}
 #endif
 
+#ifdef GDSCRIPT_CALL_SITE_CACHE
+				if (src->get_type() == Variant::OBJECT) {
+					if (Object *object = src->get_validated_object()) {
+						if (!PlainField::transfer(object, *index, dst, false)) {
+							bool accepted;
+							*dst = object->get(*index, &accepted);
+						}
+						ip += 4;
+						DISPATCH_OPCODE;
+					}
+				}
+#endif
 				bool valid;
 #ifdef DEBUG_ENABLED
 				//allow better error message in cases where src and dst are the same stack position
