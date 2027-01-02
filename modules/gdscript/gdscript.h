@@ -59,6 +59,10 @@ class GDScript : public Script {
 	GDCLASS(GDScript, Script);
 	bool tool = false;
 	bool valid = false;
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	// Zero disables lookup caches while the class is being rebuilt.
+	uint64_t lookup_generation = 0;
+#endif
 	bool reloading = false;
 	bool _is_abstract = false;
 

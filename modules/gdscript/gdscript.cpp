@@ -1429,6 +1429,9 @@ void GDScript::clear() {
 	if (clearing) {
 		return;
 	}
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	lookup_generation = 0;
+#endif
 	clearing = true;
 
 	RBSet<GDScriptFunction *> functions_to_clear;
@@ -1953,9 +1956,34 @@ Variant GDScriptInstance::callp(const StringName &p_method, const Variant **p_ar
 	}
 	while (sptr) {
 		if (likely(sptr->valid)) {
-			HashMap<StringName, GDScriptFunction *>::Iterator E = sptr->member_functions.find(p_method);
-			if (E) {
-				return E->value->call(this, p_args, p_argcount, r_error);
+			GDScriptFunction *target = nullptr;
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+			// CALL operands share a name slot within the caller. Its address
+			// is only a locality hint: always guard the interned name and the
+			// current class generation. Keep each inheritance level independent.
+			struct MethodEntry {
+				uint64_t generation;
+				const void *name_key;
+				GDScriptFunction *function;
+			};
+			static thread_local MethodEntry entries[64] = {};
+			const uint64_t generation = sptr->lookup_generation;
+			MethodEntry &entry = entries[((uintptr_t(&p_method) / sizeof(StringName)) ^ generation) & 63];
+			const void *key = p_method.data_unique_pointer();
+			if (likely(generation && entry.generation == generation && entry.name_key == key)) {
+				target = entry.function;
+			} else
+#endif
+			{
+				GDScriptFunction *const *found = sptr->member_functions.getptr(p_method);
+				target = found ? *found : nullptr;
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+				// A missing local method still requires walking the live base chain.
+				entry = { generation, key, target };
+#endif
+			}
+			if (target) {
+				return target->call(this, p_args, p_argcount, r_error);
 			}
 		}
 		sptr = sptr->base.ptr();

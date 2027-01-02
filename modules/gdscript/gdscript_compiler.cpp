@@ -3442,6 +3442,9 @@ Error GDScriptCompiler::_prepare_compilation(GDScript *p_script, const GDScriptP
 
 	parsing_classes.insert(p_script);
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	p_script->lookup_generation = 0;
+#endif
 	p_script->clearing = true;
 
 	p_script->cancel_pending_functions(true);
@@ -3865,6 +3868,11 @@ Error GDScriptCompiler::_compile_class(GDScript *p_script, const GDScriptParser:
 
 	p_script->_static_default_init();
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	// Neither the script address nor its ObjectID changes on an in-place reload.
+	static SafeNumeric<uint64_t> next_generation;
+	p_script->lookup_generation = next_generation.increment();
+#endif
 	p_script->valid = true;
 	return OK;
 }

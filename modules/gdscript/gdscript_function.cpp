@@ -234,7 +234,14 @@ GDScriptFunction::GDScriptFunction() {
 }
 
 GDScriptFunction::~GDScriptFunction() {
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	if (get_script()->member_functions.erase(name)) {
+		// Also cover individual erasure outside a bulk class rebuild.
+		get_script()->lookup_generation = 0;
+	}
+#else
 	get_script()->member_functions.erase(name);
+#endif
 
 	for (int i = 0; i < lambdas.size(); i++) {
 		memdelete(lambdas[i]);
