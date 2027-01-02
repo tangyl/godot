@@ -2518,12 +2518,12 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				// destruction of a live temporary, a conversion or a callback.
 				static_assert(ADDR_TYPE_STACK == 0);
 				const int *site = _code_ptr + ip;
-				const Variant &source = stack[site[1]];
+				const Variant &field_source = stack[site[1]];
 				Variant &target = stack[site[5]];
 				const StringName &field_name = _global_names_ptr[site[3]];
-				if (source.get_type() == Variant::OBJECT && stack[site[2]].get_type() == Variant::NIL &&
+				if (field_source.get_type() == Variant::OBJECT && stack[site[2]].get_type() == Variant::NIL &&
 						target.get_type() == Variant::VECTOR2) {
-					Object *object = source.get_validated_object();
+					Object *object = field_source.get_validated_object();
 					GDScriptInstance *instance = object ? PlainField::receiver(object) : nullptr;
 					if (instance) {
 						const int slot = PlainField::lookup(instance, field_name);
