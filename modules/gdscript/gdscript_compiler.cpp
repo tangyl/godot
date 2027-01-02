@@ -2643,7 +2643,10 @@ struct ScalarAggregate {
 	// Only snapshot non-owning scalar values. In particular, keeping a
 	// RefCounted alive until a different instruction would be observable.
 	static bool is_scalar(const Expr *p_expr) {
-		const Parser::DataType &type = p_expr->get_datatype();
+		return scalar_type(p_expr->get_datatype());
+	}
+
+	static bool scalar_type(const Parser::DataType &type) {
 		if (type.kind != Parser::DataType::BUILTIN || !type.is_hard_type() || type.is_meta_type || type.is_coroutine) {
 			return false;
 		}
@@ -2710,11 +2713,20 @@ struct ScalarAggregate {
 		return !values.is_empty();
 	}
 
+	LocalVector<const Parser::VariableNode *> fields;
+
+	Variant::Type field_type(int p_index) const {
+		return fields.is_empty() ? values[p_index]->get_datatype().builtin_type : fields[p_index]->get_datatype().builtin_type;
+	}
+
 	bool access(const Parser::SubscriptNode *p_site, bool p_write = false) {
 		if (p_site->base->type != Node::IDENTIFIER) {
 			return false;
 		}
 		const auto *base = static_cast<const Id *>(p_site->base);
+		if (!fields.is_empty() && (!p_site->is_attribute || base->name != local->identifier->name)) {
+			return false;
+		}
 		if (base->name != local->identifier->name) {
 			// Reading a different local through a constant key cannot expose
 			// this aggregate. It may have its own independent escape proof.
@@ -2745,7 +2757,7 @@ struct ScalarAggregate {
 			}
 			index = keys.find(key);
 		}
-		if (index < 0 || index >= int64_t(values.size())) {
+		if (index < 0 || index >= int64_t(fields.is_empty() ? values.size() : fields.size())) {
 			return false;
 		}
 		accesses.push_back(Access{ p_site, int(index) });
@@ -2755,6 +2767,21 @@ struct ScalarAggregate {
 	bool visit(const Expr *p_expr, bool p_input = false, int p_depth = 0) {
 		if (!p_expr || p_depth > 32) {
 			return false;
+		}
+		// With an elided object no other code may observe the absence
+		// of a live instance (e.g. through a getter or object monitor).
+		if (!fields.is_empty()) {
+			if (p_expr->is_constant) {
+				return is_scalar(p_expr);
+			}
+			if (p_expr->type == Node::IDENTIFIER) {
+				const auto *id = static_cast<const Id *>(p_expr);
+				return id->name != local->identifier->name && is_scalar(id) &&
+						(id->source == Id::LOCAL_VARIABLE || id->source == Id::LOCAL_ITERATOR || id->source == Id::FUNCTION_PARAMETER);
+			}
+			if (p_expr->type == Node::CALL) {
+				return false;
+			}
 		}
 		// Borrowing bypasses statement-end cleanup on a hit. A scalar
 		// result alone does not rule out owning intermediate values.
@@ -2829,7 +2856,7 @@ struct ScalarAggregate {
 		if (p_expr->type == Node::SUBSCRIPT) {
 			for (const Access &item : accesses) {
 				if (item.site == p_expr) {
-					return values[item.index]->get_datatype().builtin_type;
+					return field_type(item.index);
 				}
 			}
 			return Variant::NIL;
@@ -2855,7 +2882,7 @@ struct ScalarAggregate {
 				!access(static_cast<const Parser::SubscriptNode *>(p_assignment->assignee), true)) {
 			return false;
 		}
-		const Variant::Type target = values[accesses[accesses.size() - 1].index]->get_datatype().builtin_type;
+		const Variant::Type target = field_type(accesses[accesses.size() - 1].index);
 		const Variant::Type source = stored_type(p_assignment->assigned_value);
 		if (source == Variant::NIL) {
 			return false;
@@ -2888,6 +2915,9 @@ struct ScalarAggregate {
 			case Node::PASS:
 				return true;
 			case Node::VARIABLE: {
+				if (!fields.is_empty()) {
+					return false;
+				}
 				value = static_cast<const Parser::VariableNode *>(statement)->initializer;
 				if (value && (value->type == Node::ARRAY || value->type == Node::DICTIONARY)) {
 					// A second literal must be entirely independent of this one.
@@ -3097,6 +3127,146 @@ struct ScalarAggregate {
 			return nullptr;
 		}
 		return call;
+	}
+
+	// A previous iteration's instance can stay alive across the back edge,
+	// and recycled temporaries may retain a reference beyond the block.
+	// Restrict the rest of the function to code that cannot run user code,
+	// reload the class, inspect the live object count or release an owner.
+	static bool plain_value(const Expr *p_expr, int p_depth = 0) {
+		if (!p_expr || p_depth > 16 || !is_scalar(p_expr)) {
+			return false;
+		}
+		if (p_expr->is_constant) {
+			return true;
+		}
+		switch (p_expr->type) {
+			case Node::IDENTIFIER: {
+				const auto *id = static_cast<const Id *>(p_expr);
+				return id->source == Id::LOCAL_VARIABLE || id->source == Id::LOCAL_ITERATOR || id->source == Id::FUNCTION_PARAMETER;
+			}
+			case Node::UNARY_OPERATOR:
+				return plain_value(static_cast<const Parser::UnaryOpNode *>(p_expr)->operand, p_depth + 1);
+			case Node::BINARY_OPERATOR: {
+				const auto *op = static_cast<const Parser::BinaryOpNode *>(p_expr);
+				return plain_value(op->left_operand, p_depth + 1) && plain_value(op->right_operand, p_depth + 1);
+			}
+			case Node::SUBSCRIPT: {
+				const auto *site = static_cast<const Parser::SubscriptNode *>(p_expr);
+				return site->is_attribute && plain_value(site->base, p_depth + 1);
+			}
+			case Node::CALL: {
+				const auto *call = static_cast<const Parser::CallNode *>(p_expr);
+				if (call->is_super || call->get_callee_type() != Node::IDENTIFIER || Parser::get_builtin_type(call->function_name) >= Variant::VARIANT_MAX) {
+					return false;
+				}
+				for (const Expr *arg : call->arguments) {
+					if (!plain_value(arg, p_depth + 1)) {
+						return false;
+					}
+				}
+				return true;
+			}
+			default:
+				return false;
+		}
+	}
+
+	static bool plain_context(const Parser::FunctionNode *p_function, const Parser::SuiteNode *p_block, int p_index) {
+		if (p_function->is_coroutine || p_function->is_vararg() || p_function->source_lambda) {
+			return false;
+		}
+		for (const auto *arg : p_function->parameters) {
+			if (arg->initializer || !scalar_type(arg->get_datatype())) {
+				return false;
+			}
+		}
+		// Only a chain of integer loops may enclose the allocation. The
+		// allocation's own suffix is checked separately by scan().
+		const Parser::SuiteNode *block = p_function->body;
+		for (int depth = 0; block && depth <= 4; depth++) {
+			const Parser::SuiteNode *next = nullptr;
+			const int end = block == p_block ? p_index : int(block->statements.size());
+			if (end > 12) {
+				return false;
+			}
+			for (int i = 0; i < end; i++) {
+				const Node *node = block->statements[i];
+				if (node->type == Node::VARIABLE) {
+					const auto *var = static_cast<const Parser::VariableNode *>(node);
+					if (!scalar_type(var->get_datatype()) || !plain_value(var->initializer)) {
+						return false;
+					}
+				} else if (node->type == Node::FOR && !next && block != p_block) {
+					const auto *loop = static_cast<const Parser::ForNode *>(node);
+					if (!plain_value(loop->list) || loop->list->get_datatype().builtin_type != Variant::INT || loop->use_conversion_assign) {
+						return false;
+					}
+					next = loop->loop;
+				} else if (node->type != Node::RETURN || !plain_value(static_cast<const Parser::ReturnNode *>(node)->return_value)) {
+					return false;
+				}
+			}
+			if (block == p_block) {
+				return true;
+			}
+			block = next;
+		}
+		return false;
+	}
+
+	// Only a directly declared, concrete class of plain value fields.
+	// Unknown code, conversions, aliases or any object-valued use reject
+	// the entire candidate. No object is ever reconstructed in this mode.
+	const Parser::ClassNode *analyze_object(const Parser::VariableNode *p_local, const Parser::ClassNode *p_owner,
+			const Parser::SuiteNode *p_block, int p_next) {
+		local = p_local;
+		const auto *call = static_cast<const Parser::CallNode *>(p_local->initializer);
+		if (call->is_super || !call->arguments.is_empty() || call->function_name != SNAME("new") ||
+				!call->callee || call->callee->type != Node::SUBSCRIPT) {
+			return nullptr;
+		}
+		const auto *site = static_cast<const Parser::SubscriptNode *>(call->callee);
+		if (!site->is_attribute || site->base->type != Node::IDENTIFIER) {
+			return nullptr;
+		}
+		const auto *id = static_cast<const Id *>(site->base);
+		if (id->source != Id::MEMBER_CLASS || !p_owner->has_member(id->name)) {
+			return nullptr;
+		}
+		const auto member = p_owner->get_member(id->name);
+		if (member.type != Parser::ClassNode::Member::CLASS) {
+			return nullptr;
+		}
+		const Parser::ClassNode *cls = member.m_class;
+		if (cls->outer != p_owner || cls->is_abstract || cls->base_type.kind != Parser::DataType::NATIVE ||
+				cls->base_type.native_type != SNAME("RefCounted") || cls->members.is_empty() || cls->members.size() > 8) {
+			return nullptr;
+		}
+		for (const auto &m : cls->members) {
+			if (m.type != Parser::ClassNode::Member::VARIABLE) {
+				return nullptr;
+			}
+			const Parser::VariableNode *field = m.variable;
+			const auto &type = field->get_datatype();
+			if (field->is_static || field->onready || field->exported || field->property != Parser::VariableNode::PROP_NONE ||
+					field->use_conversion_assign || !scalar_type(type)) {
+				return nullptr;
+			}
+			if (field->initializer) {
+				const Variant &value = field->initializer->reduced_value;
+				// Do not merge signed zeros or NaNs across constant pools.
+				if (!field->initializer->is_constant || value.get_type() != type.builtin_type ||
+						(type.builtin_type != Variant::INT && type.builtin_type != Variant::BOOL &&
+								(type.builtin_type != Variant::FLOAT || double(value) == 0.0 || Math::is_nan(double(value))))) {
+					return nullptr;
+				}
+			}
+			fields.push_back(field);
+			keys.push_back(field->identifier->name);
+		}
+		int budget = 24;
+		return scan(p_block, p_next, 0, budget) && !accesses.is_empty() ? cls : nullptr;
 	}
 
 	bool analyze(const Parser::VariableNode *p_local, const Parser::SuiteNode *p_block, int p_next) {
@@ -3469,6 +3639,71 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 				GDScriptDataType local_type = _gdtype_from_datatype(lv->get_datatype(), codegen.script);
 
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+				if (lv->initializer && lv->initializer->type == GDScriptParser::Node::CALL && !lv->use_conversion_assign &&
+						codegen.class_node && codegen.function_node && !codegen.is_static && !codegen.function_node->is_static &&
+						!GDScriptLanguage::get_singleton()->should_track_locals() && !GDScriptLanguage::get_singleton()->should_track_call_stack() &&
+						bool(GLOBAL_GET("gdscript/experimental/replace_local_ref_counted"))) {
+					ScalarAggregate object;
+					const auto *cls = object.analyze_object(lv, codegen.class_node, p_block, i + 1);
+					const Ref<GDScript> *child = cls ? codegen.script->subclasses.getptr(cls->identifier->name) : nullptr;
+					if (child && child->is_valid() && (local_type.kind == GDScriptDataType::VARIANT || local_type.script_type == child->ptr()) &&
+							ScalarAggregate::plain_context(codegen.function_node, p_block, i)) {
+						// The suffix contains only POD operations and no declarations.
+						// Compile both paths, since reload can change the constructor,
+						// properties or layout without changing the class identity.
+						GDScriptParser::SuiteNode tail;
+						tail.is_in_loop = p_block->is_in_loop;
+						for (int j = i + 1; j < int(p_block->statements.size()); j++) {
+							tail.statements.push_back(p_block->statements[j]);
+						}
+						gen->write_if_borrowable(codegen.add_constant(*child), local);
+						LocalVector<GDScriptCodeGenerator::Address> slots;
+						for (const auto *field : object.fields) {
+							const auto slot = codegen.add_temporary(_gdtype_from_datatype(field->get_datatype(), codegen.script));
+							if (field->initializer) {
+								gen->write_assign(slot, codegen.add_constant(field->initializer->reduced_value));
+							} else {
+								gen->clear_address(slot);
+							}
+							slots.push_back(slot);
+						}
+						for (const auto &item : object.accesses) {
+							codegen.scalar_accesses.insert(item.site, slots[item.index]);
+						}
+						// Dynamic expressions also allocate Variant temporaries.
+						// Keep this extra copy of the suffix off the reference
+						// FIFO: its order affects later getter destruction even
+						// if execution never reaches this branch.
+						gen->swap_scalar_temporaries();
+						err = _parse_block(codegen, &tail, false, false);
+						gen->swap_scalar_temporaries();
+						if (err) {
+							return err;
+						}
+						for (const auto &item : object.accesses) {
+							codegen.scalar_accesses.erase(item.site);
+						}
+						for (uint32_t j = 0; j < slots.size(); j++) {
+							gen->pop_temporary();
+						}
+
+						gen->write_else();
+						const auto result = _parse_expression(codegen, err, lv->initializer);
+						if (err) {
+							return err;
+						}
+						gen->write_assign(local, result);
+						gen->pop_temporary();
+						gen->clear_temporaries();
+						err = _parse_block(codegen, &tail, false, false);
+						if (err) {
+							return err;
+						}
+						gen->write_endif();
+						i = int(p_block->statements.size()) - 1;
+						break;
+					}
+				}
 				if (lv->initializer && (lv->initializer->type == GDScriptParser::Node::ARRAY || lv->initializer->type == GDScriptParser::Node::DICTIONARY) &&
 						(local_type.kind == GDScriptDataType::VARIANT || (local_type.kind == GDScriptDataType::BUILTIN &&
 								local_type.builtin_type == (lv->initializer->type == GDScriptParser::Node::ARRAY ? Variant::ARRAY : Variant::DICTIONARY))) &&
