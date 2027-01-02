@@ -129,6 +129,18 @@ void GDScriptFunction::disassemble(const Vector<String> &p_code_lines) const {
 
 				incr += 7 + _pointer_size;
 			} break;
+			case OPCODE_NUMERIC_PAIR: {
+				text += "numeric pair ";
+				text += itos(_code_ptr[ip + 4]);
+				text += " ";
+				text += DADDR(3);
+				text += " <- ";
+				text += DADDR(1);
+				text += ", ";
+				text += DADDR(2);
+				// List the intact second instruction on its own line.
+				incr += 5;
+			} break;
 			case OPCODE_OPERATOR_VALIDATED_ASSIGN:
 			case OPCODE_OPERATOR_VALIDATED: {
 				text += opcode == OPCODE_OPERATOR_VALIDATED_ASSIGN ? "validated operator with copy " : "validated operator ";

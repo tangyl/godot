@@ -79,6 +79,11 @@ class GDScriptByteCodeGenerator : public GDScriptCodeGenerator {
 	GDScriptFunction *function = nullptr;
 
 	Vector<int> opcodes;
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	int numeric_ip = -1;
+	uint32_t numeric_slot = 0;
+	Variant::Operator numeric_op = Variant::OP_MAX;
+#endif
 	Vector<int> call_return_offsets;
 	Vector<int> validated_offsets;
 	List<RBMap<StringName, int>> stack_id_stack;
