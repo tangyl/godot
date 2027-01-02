@@ -689,6 +689,7 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_OPERATOR_VALIDATED_ASSIGN, \
 		&&OPCODE_NUMERIC_PAIR, \
 		&&OPCODE_GET_NAMED_PAIR, \
+		&&OPCODE_GET_NAMED_VECTOR2, \
 		&&OPCODE_END \
 	}; \
 	static_assert(std_size(switch_table_ops) == (OPCODE_END + 1), "Opcodes in jump table aren't the same as opcodes in enum.");
@@ -2513,6 +2514,32 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 			}
 			DISPATCH_OPCODE;
 
+			OPCODE(OPCODE_GET_NAMED_VECTOR2) {
+#ifdef GDSCRIPT_CALL_SITE_CACHE
+				// The compiler proved three distinct stack slots. Never skip
+				// destruction of a live temporary, a conversion or a callback.
+				static_assert(ADDR_TYPE_STACK == 0);
+				const int *site = _code_ptr + ip;
+				const Variant &source = stack[site[1]];
+				Variant &target = stack[site[5]];
+				const StringName &field_name = _global_names_ptr[site[3]];
+				if (source.get_type() == Variant::OBJECT && stack[site[2]].get_type() == Variant::NIL &&
+						target.get_type() == Variant::VECTOR2) {
+					Object *object = source.get_validated_object();
+					GDScriptInstance *instance = object ? PlainField::receiver(object) : nullptr;
+					if (instance) {
+						const int slot = PlainField::lookup(instance, field_name);
+						if (slot >= 0 && instance->members[slot].get_type() == Variant::VECTOR2) {
+							*VariantInternal::get_vector2(&target) = *VariantInternal::get_vector2(&instance->members[slot]);
+							ip += 10;
+							DISPATCH_OPCODE;
+						}
+					}
+				}
+#endif
+				goto named_fallback;
+			}
+
 			OPCODE(OPCODE_GET_NAMED_PAIR) {
 #ifdef GDSCRIPT_CALL_SITE_CACHE
 				GET_VARIANT_PTR(src, 0);
@@ -2531,6 +2558,7 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 			[[fallthrough]];
 #endif
 			OPCODE(OPCODE_GET_NAMED) {
+			named_fallback:
 				CHECK_SPACE(4);
 
 				GET_VARIANT_PTR(src, 0);

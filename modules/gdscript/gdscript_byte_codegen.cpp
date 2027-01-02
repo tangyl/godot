@@ -30,6 +30,7 @@
 
 #include "gdscript_byte_codegen.h"
 
+#include "core/core_string_names.h"
 #include "core/object/class_db.h"
 
 uint32_t GDScriptByteCodeGenerator::add_parameter(const StringName &p_name, bool p_is_optional, const GDScriptDataType &p_type) {
@@ -240,6 +241,18 @@ GDScriptFunction *GDScriptByteCodeGenerator::write_end() {
 	int pair_end = 0;
 	for (int offset : named_offsets) {
 		if (offset < pair_end) {
+			continue;
+		}
+		// A plain Vector2 field may be assigned straight to its typed
+		// local when the short-lived result is immediately cleared.
+		const int *site = opcodes.ptr() + offset;
+		if (opcodes.size() - offset >= 10 &&
+				site[4] == GDScriptFunction::OPCODE_ASSIGN_TYPED_BUILTIN && site[7] == Variant::VECTOR2 &&
+				site[8] == GDScriptFunction::OPCODE_ASSIGN_NULL && site[2] == site[6] && site[2] == site[9] &&
+				((site[1] | site[2] | site[5]) & GDScriptFunction::ADDR_TYPE_MASK) == 0 &&
+				site[2] >= GDScriptFunction::FIXED_ADDRESSES_MAX && site[5] >= GDScriptFunction::FIXED_ADDRESSES_MAX &&
+				site[1] != site[2] && site[1] != site[5] && site[2] != site[5]) {
+			opcodes.write[offset] = GDScriptFunction::OPCODE_GET_NAMED_VECTOR2;
 			continue;
 		}
 		if (is_named_pair(opcodes.ptr() + offset, opcodes.size() - offset)) {
@@ -1137,7 +1150,11 @@ void GDScriptByteCodeGenerator::write_get_named(const Address &p_target, const S
 		return;
 	}
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
-	named_offsets.push_back(opcodes.size());
+	// Position has an existing specialized path. Avoid a guaranteed
+	// fallback for the common typed Node2D position load.
+	if (p_name != CoreStringName(position)) {
+		named_offsets.push_back(opcodes.size());
+	}
 #endif
 	append_opcode(GDScriptFunction::OPCODE_GET_NAMED);
 	append(p_source);
