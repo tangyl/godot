@@ -39,8 +39,14 @@
 
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(GODOT_USE_TRACY) && !defined(GODOT_USE_PERFETTO) && !defined(GODOT_USE_INSTRUMENTS)
 #define GDSCRIPT_DIRECT_LEAF
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+#define GDSCRIPT_CALL_SITE_CACHE
+#include <typeinfo>
+#endif
+#include "core/core_string_names.h"
 #include "scene/2d/node_2d.h"
 #include "scene/main/scene_tree.h"
+#include "scene/scene_string_names.h"
 #endif
 
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED) && !defined(_3D_DISABLED)
@@ -2892,6 +2898,9 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 			OPCODE(OPCODE_CALL_RETURN)
 			OPCODE(OPCODE_CALL) {
 				bool call_ret = (_code_ptr[ip]) != OPCODE_CALL;
+#ifdef GDSCRIPT_CALL_SITE_CACHE
+				const int *site = &_code_ptr[ip];
+#endif
 #ifdef DEBUG_ENABLED
 				bool call_async = (_code_ptr[ip]) == OPCODE_CALL_ASYNC;
 #endif
@@ -2925,9 +2934,56 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 
 				Variant temp_ret;
 				Callable::CallError err;
-				if (call_ret) {
-					GET_INSTRUCTION_ARG(ret, argc + 1);
+				Variant *ret = call_ret ? instruction_args[argc + 1] : nullptr;
+				bool dispatched = false;
+#ifdef GDSCRIPT_CALL_SITE_CACHE
+				// Cache resolution, never the receiver or its lifetime. Match
+				// the ordinary Release Variant::callp object access.
+				if ((*site == OPCODE_CALL || *site == OPCODE_CALL_RETURN) && base->get_type() == Variant::OBJECT) {
+					Object *owner = *VariantInternal::get_object(base);
+					ScriptInstance *si = owner ? owner->get_script_instance() : nullptr;
+					// Do not ask an extension for its language or rely on it
+					// to prove the concrete type. A query can run extension code.
+					if (si && typeid(*si) == typeid(GDScriptInstance) &&
+							(owner->is_ref_counted() ? &owner->get_gdtype() == &RefCounted::get_gdtype_static() : can_call_leaf_directly(owner))) {
+						GDScriptInstance *instance = static_cast<GDScriptInstance *>(si);
+						GDScript *script = instance->script.ptr();
+						if (script && script->valid && script->lookup_generation) {
+							struct CallSite {
+								const int *site;
+								const void *method;
+								uint64_t generation;
+								GDScriptFunction *target;
+							};
+							// Mixing the generation into the index lets different
+							// classes share one bytecode site without constant eviction.
+							static thread_local CallSite sites[64] = {};
+							const uint64_t generation = script->lookup_generation;
+							CallSite &entry = sites[((uintptr_t(site) / sizeof(int)) ^ generation) & 63];
+							const void *key = methodname->data_unique_pointer();
+							if (unlikely(entry.site != site || entry.generation != generation || entry.method != key)) {
+								// free precedes script dispatch. _ready runs implicit
+								// initializers. Inherited methods depend on other generations.
+								GDScriptFunction *const *found = (*methodname == CoreStringName(free_) || *methodname == SceneStringName(_ready))
+										? nullptr
+										: script->member_functions.getptr(*methodname);
+								entry = { site, key, generation, found ? *found : nullptr };
+							}
+							if (entry.target) {
+								// Preserve argument validation, default arguments and
+								// return lifetime. The call may replace the instance.
+								err.error = Callable::CallError::CALL_OK;
+								temp_ret = entry.target->call(instance, (const Variant **)argptrs, argc, err);
+								dispatched = true;
+							}
+						}
+					}
+				}
+#endif
+				if (!dispatched) {
 					base->callp(*methodname, (const Variant **)argptrs, argc, temp_ret, err);
+				}
+				if (call_ret) {
 					*ret = temp_ret;
 #ifdef DEBUG_ENABLED
 					if (ret->get_type() == Variant::NIL) {
@@ -2956,8 +3012,6 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 						}
 					}
 #endif
-				} else {
-					base->callp(*methodname, (const Variant **)argptrs, argc, temp_ret, err);
 				}
 #ifdef DEBUG_ENABLED
 
