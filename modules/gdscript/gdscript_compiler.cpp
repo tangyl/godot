@@ -3054,7 +3054,7 @@ struct ScalarAggregate {
 	// A short postorder program, local to this call. Keep the callee's
 	// grouping and operator types, including intermediate rounding.
 	struct Projection {
-		enum Kind { FIELD, PARAMETER, CONSTANT, BINARY } kind;
+		enum Kind { FIELD, PARAMETER, CONSTANT, LOCAL, BINARY } kind;
 		Variant::Type type;
 		int left = -1;
 		int right = -1;
@@ -3067,7 +3067,7 @@ struct ScalarAggregate {
 		return p_type == Variant::INT || p_type == Variant::FLOAT || p_type == Variant::VECTOR2 || p_type == Variant::VECTOR3;
 	}
 
-	int project(const Expr *p_expr, const Parser::FunctionNode *p_fn, int &r_budget) {
+	int project(const Expr *p_expr, const Parser::FunctionNode *p_fn, const LocalVector<int> &p_initializers, int &r_budget) {
 		if (!p_expr || --r_budget < 0) {
 			return -1;
 		}
@@ -3100,6 +3100,18 @@ struct ScalarAggregate {
 			projection.push_back({ Projection::FIELD, type, index });
 		} else if (p_expr->type == Node::IDENTIFIER) {
 			const auto *id = static_cast<const Id *>(p_expr);
+			if (id->source == Id::LOCAL_VARIABLE) {
+				// Resolve by declaration identity. Earlier initializers stay live
+				// until the entire program has consumed their results.
+				for (uint32_t i = 0; i < p_initializers.size(); i++) {
+					if (p_fn->body->statements[i] == id->variable_source) {
+						const int index = p_initializers[i];
+						projection.push_back({ Projection::LOCAL, projection[index].type, index });
+						return int(projection.size()) - 1;
+					}
+				}
+				return -1;
+			}
 			if (id->source != Id::FUNCTION_PARAMETER) {
 				return -1;
 			}
@@ -3114,11 +3126,11 @@ struct ScalarAggregate {
 			if (op->variant_op != Variant::OP_ADD && op->variant_op != Variant::OP_SUBTRACT && op->variant_op != Variant::OP_MULTIPLY) {
 				return -1;
 			}
-			const int lhs = project(op->left_operand, p_fn, r_budget);
+			const int lhs = project(op->left_operand, p_fn, p_initializers, r_budget);
 			if (lhs < 0) {
 				return -1;
 			}
-			const int rhs = project(op->right_operand, p_fn, r_budget);
+			const int rhs = project(op->right_operand, p_fn, p_initializers, r_budget);
 			if (rhs < 0) {
 				return -1;
 			}
@@ -3164,7 +3176,8 @@ struct ScalarAggregate {
 		const auto *fn = p_class->get_member(name).function;
 		if (arg->source != Id::LOCAL_VARIABLE || arg->variable_source != local || fn->is_static || fn->is_abstract ||
 				fn->is_coroutine || fn->is_vararg() || fn->parameters.size() != call->arguments.size() || !fn->default_arg_values.is_empty() ||
-				!fn->body || fn->body->statements.size() != 1 || fn->body->statements[0]->type != Node::RETURN) {
+				!fn->body || fn->body->statements.is_empty() || fn->body->statements.size() > 4 ||
+				fn->body->statements[fn->body->statements.size() - 1]->type != Node::RETURN) {
 			return nullptr;
 		}
 		const auto &param = fn->parameters[0]->get_datatype();
@@ -3185,9 +3198,31 @@ struct ScalarAggregate {
 				return nullptr;
 			}
 		}
-		const Expr *value = static_cast<const Parser::ReturnNode *>(fn->body->statements[0])->return_value;
+		// Accept a straight-line prefix of numeric local declarations only.
+		// Charge every initializer to the same expression budget as the return.
 		int budget = 15;
-		const int root = project(value, fn, budget);
+		LocalVector<int> initializers;
+		const auto &body = fn->body->statements;
+		const int last = int(body.size()) - 1;
+		for (int i = 0; i < last; i++) {
+			if (body[i]->type != Node::VARIABLE) {
+				return nullptr;
+			}
+			const auto *decl = static_cast<const Parser::VariableNode *>(body[i]);
+			const auto &type = decl->get_datatype();
+			if (!scalar_type(type) || !numeric(type.builtin_type)) {
+				return nullptr;
+			}
+			const int slot = project(decl->initializer, fn, initializers, budget);
+			// A dynamic subscript may normally need a conversion check. Elide
+			// that check only when the projected value already has the exact type.
+			if (slot < 0 || projection[slot].type != type.builtin_type) {
+				return nullptr;
+			}
+			initializers.push_back(slot);
+		}
+		const Expr *value = static_cast<const Parser::ReturnNode *>(body[last])->return_value;
+		const int root = project(value, fn, initializers, budget);
 		if (root < 0 || accesses.is_empty() || projection[root].type != ret.builtin_type) {
 			return nullptr;
 		}
@@ -3883,6 +3918,9 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 										break;
 									case Projection::CONSTANT:
 										dst = codegen.add_constant(part.constant->reduced_value);
+										break;
+									case Projection::LOCAL:
+										dst = operands[part.left];
 										break;
 									case Projection::BINARY: {
 										dst = result;
