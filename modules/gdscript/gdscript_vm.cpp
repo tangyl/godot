@@ -1617,6 +1617,18 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				operator_func(a, b, dst);
 
 				ip += 5;
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+				// Fuse a validated integer result with its immediate copy. Both
+				// writes remain observable, and a branch to ASSIGN still works.
+				// Leave type changes and their cleanup to the original handler.
+				if (_code_ptr[ip] == OPCODE_ASSIGN && _code_ptr[ip + 2] == _code_ptr[ip - 2]) {
+					GET_VARIANT_PTR(target, 0);
+					if (dst->get_type() == Variant::INT && target->get_type() == Variant::INT) {
+						*VariantInternal::get_int(target) = *VariantInternal::get_int(dst);
+						ip += 3;
+					}
+				}
+#endif
 			}
 			DISPATCH_OPCODE;
 
