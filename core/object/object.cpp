@@ -2554,17 +2554,18 @@ void ObjectDBBatch::PositionEligibility::cleanup() {
 
 // Keep slot internals inside ObjectDB. The validator is installed once at
 // core startup and has no dependency on scene or scripting types.
-static bool (*validate_object_span)(const Variant *, int) = nullptr;
+static bool (*validate_object_span)(const Variant *, int, int *) = nullptr;
 
-bool ObjectDBBatch::validate_non_ref_objects(const Variant *p_values, int p_count) {
-	return validate_object_span && p_values && p_count >= 0 && validate_object_span(p_values, p_count);
+bool ObjectDBBatch::validate_non_ref_objects(const Variant *p_values, int p_count, int *r_position_prefix) {
+	return validate_object_span && p_values && p_count >= 0 && validate_object_span(p_values, p_count, r_position_prefix);
 }
 
 void ObjectDB::setup() {
-	validate_object_span = [](const Variant *p_values, int p_count) {
+	validate_object_span = [](const Variant *p_values, int p_count, int *r_position_prefix) {
 		// Limit lock hold time even for very large arrays. Do not call any
 		// object methods, allocate or report errors while holding the lock.
 		constexpr int BATCH_SIZE = 128;
+		int prefix = r_position_prefix ? p_count : 0;
 		for (int i = 0; i < p_count;) {
 			const int end = i + MIN(BATCH_SIZE, p_count - i);
 			spin_lock.lock();
@@ -2581,11 +2582,19 @@ void ObjectDB::setup() {
 						object_slots[slot].object != *VariantInternal::get_object(value))) {
 					break;
 				}
+				// The cache is authoritative only after the live identity
+				// check. Keep the first miss even across lock boundaries.
+				if (i < prefix && !ObjectDBBatch::PositionEligibility::contains(id)) {
+					prefix = i;
+				}
 			}
 			spin_lock.unlock();
 			if (unlikely(i != end)) {
 				return false;
 			}
+		}
+		if (r_position_prefix) {
+			*r_position_prefix = prefix;
 		}
 		return true;
 	};
