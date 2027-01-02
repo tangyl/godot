@@ -3078,11 +3078,47 @@ struct ScalarAggregate {
 		return call;
 	}
 
+	const Id *branch_flag = nullptr;
+	bool scalar_on_true = false;
+
 	bool analyze(const Parser::VariableNode *p_local, const Parser::SuiteNode *p_block, int p_next) {
 		local = p_local;
 		int budget = 24;
-		return !p_local->use_conversion_assign && collect(p_local->initializer) &&
-				scan(p_block, p_next, 0, budget) && !accesses.is_empty();
+		if (p_local->use_conversion_assign || !collect(p_local->initializer)) {
+			return false;
+		}
+		if (scan(p_block, p_next, 0, budget)) {
+			return !accesses.is_empty();
+		}
+
+		// The last branch has no subsequent use of this block-local value.
+		// Reuse only a plain boolean slot: neither evaluation nor a second
+		// read can run a getter or observe a change by another script.
+		if (p_next + 1 != int(p_block->statements.size()) || p_block->statements[p_next]->type != Node::IF) {
+			return false;
+		}
+		const auto *branch = static_cast<const Parser::IfNode *>(p_block->statements[p_next]);
+		if (!branch->false_block || branch->condition->type != Node::IDENTIFIER || branch->condition->is_constant ||
+				!is_scalar(branch->condition) || branch->condition->type_constraint.builtin_type != Variant::BOOL) {
+			return false;
+		}
+		const Id *flag = static_cast<const Id *>(branch->condition);
+		if ((flag->source != Id::LOCAL_VARIABLE && flag->source != Id::FUNCTION_PARAMETER) || flag->name == local->identifier->name) {
+			return false;
+		}
+
+		// Discard every tentative rewrite from a rejected arm. The other
+		// arm keeps the original container, including its identity and keys.
+		for (int arm = 0; arm < 2; arm++) {
+			accesses.clear();
+			budget = 24;
+			if (scan(arm == 0 ? branch->true_block : branch->false_block, 0, 0, budget) && !accesses.is_empty()) {
+				branch_flag = flag;
+				scalar_on_true = arm == 0;
+				return true;
+			}
+		}
+		return false;
 	}
 };
 } // namespace
@@ -3461,17 +3497,56 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 								return err;
 							}
 						}
-						for (uint32_t j = 0; j < sources.size(); j++) {
-							gen->write_assign(snapshots[j], sources[j]);
+						// Keep both arms in the same temporary pool. Evaluate inputs
+						// once and release recycled slots at the original statement.
+						auto write_scalar = [&]() {
+							for (uint32_t j = 0; j < sources.size(); j++) {
+								gen->write_assign(snapshots[j], sources[j]);
+							}
+							gen->write_assign_null(container);
+							gen->write_assign_null(local);
+						};
+						if (aggregate.branch_flag) {
+							const Address flag = _parse_expression(codegen, err, aggregate.branch_flag);
+							if (err) {
+								return err;
+							}
+							gen->write_if(flag);
+							if (aggregate.scalar_on_true) {
+								write_scalar();
+								gen->write_else();
+							}
+							if (aggregate.keys.is_empty()) {
+								Vector<Address> inputs;
+								for (const Address &value : sources) {
+									inputs.push_back(value);
+								}
+								gen->write_construct_array(container, inputs);
+							} else {
+								const auto *dict = static_cast<const GDScriptParser::DictionaryNode *>(lv->initializer);
+								Vector<Address> inputs;
+								for (uint32_t j = 0; j < sources.size(); j++) {
+									inputs.push_back(dict->style == GDScriptParser::DictionaryNode::LUA_TABLE
+													? codegen.add_constant(aggregate.keys[j])
+													: codegen.add_constant(dict->elements[j].key->reduced_value));
+									inputs.push_back(sources[j]);
+								}
+								gen->write_construct_dictionary(container, inputs);
+							}
+							gen->write_assign(local, container);
+							if (!aggregate.scalar_on_true) {
+								gen->write_else();
+								write_scalar();
+							}
+							gen->write_endif();
+						} else {
+							write_scalar();
 						}
 						for (const Address &source : sources) {
 							if (source.mode == Address::TEMPORARY) {
 								gen->pop_temporary();
 							}
 						}
-						// Either recycled slot may still own an object.
-						gen->write_assign_null(container);
-						gen->write_assign_null(local);
 						gen->pop_temporary();
 						for (const auto &item : aggregate.accesses) {
 							codegen.scalar_accesses.insert(item.site, snapshots[item.index]);
