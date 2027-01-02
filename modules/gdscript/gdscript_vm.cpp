@@ -878,7 +878,8 @@ _NO_INLINE_ bool GDScriptFunction::_try_call_unboxed(Object *p_ref_owner, const 
 	// Reference-counted owners can observe construction and destruction of
 	// self. Hold the same reference, after argument binding and through return
 	// materialization, without constructing the rest of the Variant frame.
-	Variant self(p_ref_owner);
+	// A null Object still gets an OBJECT tag and requires cleanup. Only pin real owners.
+	Variant self = p_ref_owner ? Variant(p_ref_owner) : Variant();
 	for (int i = 0; i < program[1]; i++, cursor += 2) {
 		const Variant *value = &_constants_ptr[cursor[1]];
 		regs.load(cursor[0], value->get_type(), value);
