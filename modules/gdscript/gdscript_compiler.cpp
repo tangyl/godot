@@ -2868,66 +2868,90 @@ struct ScalarAggregate {
 				Variant::get_operator_return_type(op, target, source) == target;
 	}
 
-	// The same typed snapshots stay live across both arms and the join.
-	// Check even a cold branch before committing any substitution. Bound
-	// the full traversal as well as the length of each individual suite.
+	// Keep snapshots on paths that only use fields. On an escaping path
+	// restore the original value once, immediately before its first unknown
+	// use. That path then uses ordinary operations, including aliasing.
+	LocalVector<const Node *> materialize;
+	bool allow_partial = false;
+
+	bool scan_statement(const Node *statement, int p_depth, int &r_budget) {
+		const Expr *value = nullptr;
+		switch (statement->type) {
+			case Node::IF: {
+				const auto *branch = static_cast<const Parser::IfNode *>(statement);
+				if (!visit(branch->condition) || !scan(branch->true_block, 0, p_depth + 1, r_budget) ||
+						(branch->false_block && !scan(branch->false_block, 0, p_depth + 1, r_budget))) {
+					return false;
+				}
+				return true;
+			}
+			case Node::PASS:
+				return true;
+			case Node::VARIABLE: {
+				value = static_cast<const Parser::VariableNode *>(statement)->initializer;
+				if (value && (value->type == Node::ARRAY || value->type == Node::DICTIONARY)) {
+					// A second literal must be entirely independent of this one.
+					ScalarAggregate other;
+					other.local = local;
+					if (!other.collect(value)) {
+						return false;
+					}
+					return true;
+				}
+			} break;
+			case Node::ASSIGNMENT: {
+				const auto *assign = static_cast<const Parser::AssignmentNode *>(statement);
+				if (assign->assignee->type == Node::SUBSCRIPT) {
+					if (!store(assign)) {
+						return false;
+					}
+					return true;
+				}
+				if (assign->assignee->type != Node::IDENTIFIER || !visit(assign->assignee)) {
+					return false;
+				}
+				value = assign->assigned_value;
+			} break;
+			case Node::CALL:
+				value = static_cast<const Parser::CallNode *>(statement);
+				break;
+			case Node::RETURN:
+				value = static_cast<const Parser::ReturnNode *>(statement)->return_value;
+				break;
+			default:
+				return false;
+		}
+		return visit(value);
+	}
+
 	bool scan(const Parser::SuiteNode *p_block, int p_next, int p_depth, int &r_budget) {
 		const int count = int(p_block->statements.size()) - p_next;
-		if (p_depth > 4 || count > 8 || count > r_budget) {
+		if (p_depth > 4 || count > 12 || count > r_budget) {
 			return false;
 		}
 		r_budget -= count;
+		bool joined = false;
 		for (int i = p_next; i < int(p_block->statements.size()); i++) {
 			const Node *statement = p_block->statements[i];
-			const Expr *value = nullptr;
-			switch (statement->type) {
-				case Node::IF: {
-					const auto *branch = static_cast<const Parser::IfNode *>(statement);
-					if (!visit(branch->condition) || !scan(branch->true_block, 0, p_depth + 1, r_budget) ||
-							(branch->false_block && !scan(branch->false_block, 0, p_depth + 1, r_budget))) {
-						return false;
-					}
-					continue;
-				}
-				case Node::PASS:
-					continue;
-				case Node::VARIABLE: {
-					value = static_cast<const Parser::VariableNode *>(statement)->initializer;
-					if (value && (value->type == Node::ARRAY || value->type == Node::DICTIONARY)) {
-						// A second literal must be entirely independent of this one.
-						ScalarAggregate other;
-						other.local = local;
-						if (!other.collect(value)) {
-							return false;
-						}
-						continue;
-					}
-				} break;
-				case Node::ASSIGNMENT: {
-					const auto *assign = static_cast<const Parser::AssignmentNode *>(statement);
-					if (assign->assignee->type == Node::SUBSCRIPT) {
-						if (!store(assign)) {
-							return false;
-						}
-						continue;
-					}
-					if (assign->assignee->type != Node::IDENTIFIER || !visit(assign->assignee)) {
-						return false;
-					}
-					value = assign->assigned_value;
-				} break;
-				case Node::CALL:
-					value = static_cast<const Parser::CallNode *>(statement);
-					break;
-				case Node::RETURN:
-					value = static_cast<const Parser::ReturnNode *>(statement)->return_value;
-					break;
-				default:
+			const uint32_t old_reads = accesses.size();
+			const uint32_t old_sites = materialize.size();
+			if (!scan_statement(statement, p_depth, r_budget)) {
+				if (!allow_partial || p_depth == 0 || joined) {
 					return false;
+				}
+				// Roll back any partial traversal of this statement. No
+				// substitution is legal in the remainder of this branch.
+				accesses.resize(old_reads);
+				materialize.resize(old_sites);
+				materialize.push_back(statement);
+				return true;
 			}
-			if (!visit(value)) {
+			// An alias may have mutated the real container on just one
+			// incoming edge. Only unrelated work is legal after this join.
+			if (joined && (old_reads != accesses.size() || old_sites != materialize.size())) {
 				return false;
 			}
+			joined = joined || old_sites != materialize.size();
 		}
 		return true;
 	}
@@ -3075,47 +3099,12 @@ struct ScalarAggregate {
 		return call;
 	}
 
-	const Id *branch_flag = nullptr;
-	bool scalar_on_true = false;
-
 	bool analyze(const Parser::VariableNode *p_local, const Parser::SuiteNode *p_block, int p_next) {
 		local = p_local;
-		int budget = 24;
-		if (p_local->use_conversion_assign || !collect(p_local->initializer)) {
-			return false;
-		}
-		if (scan(p_block, p_next, 0, budget)) {
-			return !accesses.is_empty();
-		}
-
-		// The last branch has no subsequent use of this block-local value.
-		// Reuse only a plain boolean slot: neither evaluation nor a second
-		// read can run a getter or observe a change by another script.
-		if (p_next + 1 != int(p_block->statements.size()) || p_block->statements[p_next]->type != Node::IF) {
-			return false;
-		}
-		const auto *branch = static_cast<const Parser::IfNode *>(p_block->statements[p_next]);
-		if (!branch->false_block || branch->condition->type != Node::IDENTIFIER || branch->condition->is_constant ||
-				!is_scalar(branch->condition) || branch->condition->get_datatype().builtin_type != Variant::BOOL) {
-			return false;
-		}
-		const Id *flag = static_cast<const Id *>(branch->condition);
-		if ((flag->source != Id::LOCAL_VARIABLE && flag->source != Id::FUNCTION_PARAMETER) || flag->name == local->identifier->name) {
-			return false;
-		}
-
-		// Discard every tentative rewrite from a rejected arm. The other
-		// arm keeps the original container, including its identity and keys.
-		for (int arm = 0; arm < 2; arm++) {
-			accesses.clear();
-			budget = 24;
-			if (scan(arm == 0 ? branch->true_block : branch->false_block, 0, 0, budget) && !accesses.is_empty()) {
-				branch_flag = flag;
-				scalar_on_true = arm == 0;
-				return true;
-			}
-		}
-		return false;
+		int budget = 32;
+		allow_partial = true;
+		return !p_local->use_conversion_assign && collect(p_local->initializer) &&
+				scan(p_block, p_next, 0, budget) && !accesses.is_empty();
 	}
 };
 } // namespace
@@ -3141,6 +3130,17 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 
 		gen->write_newline(s->start_line);
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+		if (const auto *pending = codegen.materializations.getptr(s)) {
+			for (const auto &item : *pending) {
+				if (item.dictionary) {
+					gen->write_construct_dictionary(item.local, item.inputs);
+				} else {
+					gen->write_construct_array(item.local, item.inputs);
+				}
+			}
+		}
+#endif
 		switch (s->type) {
 			case GDScriptParser::Node::MATCH: {
 				const GDScriptParser::MatchNode *match = static_cast<const GDScriptParser::MatchNode *>(s);
@@ -3495,50 +3495,27 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 								return err;
 							}
 						}
-						// Keep both arms in the same temporary pool. Evaluate inputs
-						// once and release recycled slots at the original statement.
-						auto write_scalar = [&]() {
-							for (uint32_t j = 0; j < sources.size(); j++) {
-								gen->write_assign(snapshots[j], sources[j]);
-							}
-							gen->write_assign_null(container);
-							gen->write_assign_null(local);
-						};
-						if (aggregate.branch_flag) {
-							const Address flag = _parse_expression(codegen, err, aggregate.branch_flag);
-							if (err) {
-								return err;
-							}
-							gen->write_if(flag);
-							if (aggregate.scalar_on_true) {
-								write_scalar();
-								gen->write_else();
-							}
-							if (aggregate.keys.is_empty()) {
-								Vector<Address> inputs;
-								for (const Address &value : sources) {
-									inputs.push_back(value);
-								}
-								gen->write_construct_array(container, inputs);
-							} else {
-								const auto *dict = static_cast<const GDScriptParser::DictionaryNode *>(lv->initializer);
-								Vector<Address> inputs;
-								for (uint32_t j = 0; j < sources.size(); j++) {
-									inputs.push_back(dict->style == GDScriptParser::DictionaryNode::LUA_TABLE
+						for (uint32_t j = 0; j < sources.size(); j++) {
+							gen->write_assign(snapshots[j], sources[j]);
+						}
+						gen->write_assign_null(container);
+						gen->write_assign_null(local);
+						if (!aggregate.materialize.is_empty()) {
+							CodeGen::Materialization plan;
+							plan.local = local;
+							plan.dictionary = !aggregate.keys.is_empty();
+							for (uint32_t j = 0; j < snapshots.size(); j++) {
+								if (plan.dictionary) {
+									const auto *dict = static_cast<const GDScriptParser::DictionaryNode *>(lv->initializer);
+									plan.inputs.push_back(dict->style == GDScriptParser::DictionaryNode::LUA_TABLE
 													? codegen.add_constant(aggregate.keys[j])
 													: codegen.add_constant(dict->elements[j].key->reduced_value));
-									inputs.push_back(sources[j]);
 								}
-								gen->write_construct_dictionary(container, inputs);
+								plan.inputs.push_back(snapshots[j]);
 							}
-							gen->write_assign(local, container);
-							if (!aggregate.scalar_on_true) {
-								gen->write_else();
-								write_scalar();
+							for (const auto *site : aggregate.materialize) {
+								codegen.materializations[site].push_back(plan);
 							}
-							gen->write_endif();
-						} else {
-							write_scalar();
 						}
 						for (const Address &source : sources) {
 							if (source.mode == Address::TEMPORARY) {

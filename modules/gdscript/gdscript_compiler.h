@@ -83,6 +83,12 @@ class GDScriptCompiler {
 		HashMap<StringName, GDScriptCodeGenerator::Address> locals;
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
 		HashMap<const GDScriptParser::SubscriptNode *, GDScriptCodeGenerator::Address> scalar_accesses;
+		struct Materialization {
+			GDScriptCodeGenerator::Address local;
+			Vector<GDScriptCodeGenerator::Address> inputs;
+			bool dictionary = false;
+		};
+		HashMap<const GDScriptParser::Node *, LocalVector<Materialization>> materializations;
 		const GDScriptParser::CallNode *borrowed_call = nullptr;
 		GDScriptCodeGenerator::Address borrowed_result;
 #endif
