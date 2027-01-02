@@ -42,6 +42,9 @@ class GDScriptByteCodeGenerator : public GDScriptCodeGenerator {
 		Variant::Type type = Variant::NIL;
 		bool can_contain_object = true;
 		Vector<int> bytecode_indices;
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+		int last_clear_operand = -1;
+#endif
 
 		StackSlot() = default;
 		StackSlot(Variant::Type p_type, bool p_can_contain_object) :
@@ -80,6 +83,8 @@ class GDScriptByteCodeGenerator : public GDScriptCodeGenerator {
 
 	Vector<int> opcodes;
 #if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	int clear_region_start = 0;
+	int last_temporary_clear = -1;
 	int numeric_ip = -1;
 	uint32_t numeric_slot = 0;
 	Variant::Operator numeric_op = Variant::OP_MAX;
@@ -464,7 +469,19 @@ class GDScriptByteCodeGenerator : public GDScriptCodeGenerator {
 		opcodes.push_back(get_lambda_function_pos(p_lambda_function));
 	}
 
+	// A jump can bypass earlier cleanup, even for a slot currently in the pool.
+	void invalidate_temporary_clears(int p_jump = -1) {
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+		// A forward edge with no intervening clear cannot introduce a
+		// false proof. Any other use already changed the relocation list.
+		if (last_temporary_clear > p_jump) {
+			clear_region_start = opcodes.size();
+		}
+#endif
+	}
+
 	void patch_jump(int p_address) {
+		invalidate_temporary_clears(p_address);
 		opcodes.write[p_address] = opcodes.size();
 	}
 

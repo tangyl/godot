@@ -1216,6 +1216,19 @@ void GDScriptByteCodeGenerator::write_assign(const Address &p_target, const Addr
 }
 
 void GDScriptByteCodeGenerator::write_assign_null(const Address &p_target) {
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	if (p_target.mode == Address::TEMPORARY) {
+		// Every use records an operand for relocation. A previous clear
+		// still holds if no edge bypassed it and no later use exists.
+		// Keep the pool and pending cleanup order unchanged.
+		StackSlot &slot = temporaries.write[p_target.address];
+		if (slot.last_clear_operand >= clear_region_start && slot.bytecode_indices[slot.bytecode_indices.size() - 1] == slot.last_clear_operand) {
+			return;
+		}
+		slot.last_clear_operand = opcodes.size() + 1;
+		last_temporary_clear = slot.last_clear_operand;
+	}
+#endif
 	append_opcode(GDScriptFunction::OPCODE_ASSIGN_NULL);
 	append(p_target);
 }
@@ -1237,6 +1250,7 @@ void GDScriptByteCodeGenerator::write_assign_default_parameter(const Address &p_
 		write_assign(p_dst, p_src);
 	}
 	function->default_arguments.push_back(opcodes.size());
+	invalidate_temporary_clears();
 }
 
 void GDScriptByteCodeGenerator::write_store_global(const Address &p_dst, int p_global_index) {
@@ -1738,6 +1752,7 @@ void GDScriptByteCodeGenerator::write_await(const Address &p_target, const Addre
 	append_opcode(GDScriptFunction::OPCODE_AWAIT);
 	append(p_operand);
 	append_opcode(GDScriptFunction::OPCODE_AWAIT_RESUME);
+	invalidate_temporary_clears();
 	append(p_target);
 }
 
@@ -1971,6 +1986,7 @@ void GDScriptByteCodeGenerator::write_for(const Address &p_variable, bool p_use_
 	append(opcodes.size() + (p_is_range || segmented ? 7 : 6)); // Skip over 'continue' code.
 
 	// Next iteration.
+	invalidate_temporary_clears();
 	int continue_addr = opcodes.size();
 	continue_addrs.push_back(continue_addr);
 	append_opcode(segmented ? GDScriptFunction::OPCODE_ITERATE_POSITION : iterate_opcode);
@@ -2025,6 +2041,7 @@ void GDScriptByteCodeGenerator::write_endfor(bool p_is_range) {
 }
 
 void GDScriptByteCodeGenerator::start_while_condition() {
+	invalidate_temporary_clears();
 	current_breaks_to_patch.push_back(List<int>());
 	continue_addrs.push_back(opcodes.size());
 }
