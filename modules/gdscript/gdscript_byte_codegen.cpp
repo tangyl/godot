@@ -197,6 +197,18 @@ GDScriptFunction *GDScriptByteCodeGenerator::write_end() {
 		}
 	}
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+	// Match actual instruction boundaries after temporary addresses are final.
+	// Only change the producer. An alternative edge can still enter ASSIGN
+	// directly, and all branch targets and call offsets keep their meaning.
+	for (int offset : validated_offsets) {
+		const int next = offset + 5;
+		if (opcodes[next] == GDScriptFunction::OPCODE_ASSIGN && opcodes[next + 2] == opcodes[offset + 3]) {
+			opcodes.write[offset] = GDScriptFunction::OPCODE_OPERATOR_VALIDATED_ASSIGN;
+		}
+	}
+#endif
+
 	if (constant_map.size()) {
 		function->_constant_count = constant_map.size();
 		function->constants.resize(constant_map.size());

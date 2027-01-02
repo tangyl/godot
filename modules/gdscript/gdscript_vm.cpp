@@ -286,6 +286,18 @@ static _FORCE_INLINE_ Variant get_object_position(Object *p_object, const String
 }
 #endif
 
+static _FORCE_INLINE_ void copy_validated_result(Variant *p_target, const Variant *p_result) {
+	// Leave type changes and any associated cleanup to Variant.
+	const Variant::Type type = p_result->get_type();
+	if (type == Variant::INT && p_target->get_type() == Variant::INT) {
+		*VariantInternal::get_int(p_target) = *VariantInternal::get_int(p_result);
+	} else if (type == Variant::FLOAT && p_target->get_type() == Variant::FLOAT) {
+		*VariantInternal::get_float(p_target) = *VariantInternal::get_float(p_result);
+	} else {
+		*p_target = *p_result;
+	}
+}
+
 #ifdef DEBUG_ENABLED
 
 static bool _profile_count_as_native(const Object *p_base_obj, const StringName &p_methodname) {
@@ -640,6 +652,7 @@ void (*type_init_function_table[])(Variant *) = {
 		&&OPCODE_ASSERT, \
 		&&OPCODE_BREAKPOINT, \
 		&&OPCODE_LINE, \
+		&&OPCODE_OPERATOR_VALIDATED_ASSIGN, \
 		&&OPCODE_END \
 	}; \
 	static_assert(std_size(switch_table_ops) == (OPCODE_END + 1), "Opcodes in jump table aren't the same as opcodes in enum.");
@@ -1578,18 +1591,26 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 				operator_func(a, b, dst);
 
 				ip += 5;
-#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
-				// Fuse a validated integer result with its immediate copy. Both
-				// writes remain observable, and a branch to ASSIGN still works.
-				// Leave type changes and their cleanup to the original handler.
-				if (_code_ptr[ip] == OPCODE_ASSIGN && _code_ptr[ip + 2] == _code_ptr[ip - 2]) {
-					GET_VARIANT_PTR(target, 0);
-					if (dst->get_type() == Variant::INT && target->get_type() == Variant::INT) {
-						*VariantInternal::get_int(target) = *VariantInternal::get_int(dst);
-						ip += 3;
-					}
-				}
-#endif
+			}
+			DISPATCH_OPCODE;
+
+			OPCODE(OPCODE_OPERATOR_VALIDATED_ASSIGN) {
+				CHECK_SPACE(8);
+
+				int operator_idx = _code_ptr[ip + 4];
+				GD_ERR_BREAK(operator_idx < 0 || operator_idx >= _operator_funcs_count);
+				Variant::ValidatedOperatorEvaluator operator_func = _operator_funcs_ptr[operator_idx];
+
+				GET_VARIANT_PTR(a, 0);
+				GET_VARIANT_PTR(b, 1);
+				GET_VARIANT_PTR(dst, 2);
+
+				operator_func(a, b, dst);
+
+				ip += 5;
+				GET_VARIANT_PTR(target, 0);
+				copy_validated_result(target, dst);
+				ip += 3;
 			}
 			DISPATCH_OPCODE;
 
