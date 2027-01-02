@@ -942,8 +942,45 @@ _NO_INLINE_ bool GDScriptFunction::_try_call_unboxed(Object *p_ref_owner, const 
 		const Variant *value = &_constants_ptr[cursor[1]];
 		regs.load(cursor[0], value->get_type(), value);
 	}
-	regs.execute(cursor, program + unboxed_leaf.size());
-	const int result = program[0];
+	const int *end = program + unboxed_leaf.size();
+	int result = program[0];
+	if (result < 0) {
+		// Terminal integer if/else. Signed comparisons, including above
+		// 2^53, and only the selected arm's arithmetic is evaluated.
+		const int64_t lhs = int64_t(regs.integers[cursor[1]]);
+		const int64_t rhs = int64_t(regs.integers[cursor[2]]);
+		bool take;
+		switch (cursor[0]) {
+			case Variant::OP_EQUAL:
+				take = lhs == rhs;
+				break;
+			case Variant::OP_NOT_EQUAL:
+				take = lhs != rhs;
+				break;
+			case Variant::OP_LESS:
+				take = lhs < rhs;
+				break;
+			case Variant::OP_LESS_EQUAL:
+				take = lhs <= rhs;
+				break;
+			case Variant::OP_GREATER:
+				take = lhs > rhs;
+				break;
+			case Variant::OP_GREATER_EQUAL:
+				take = lhs >= rhs;
+				break;
+			default:
+				CRASH_NOW();
+		}
+		const int *first = cursor + 6;
+		const int *second = first + cursor[3];
+		result = cursor[take ? 4 : 5];
+		cursor = take ? first : second;
+		if (take) {
+			end = second;
+		}
+	}
+	regs.execute(cursor, end);
 	VariantInternal::initialize(&r_result, return_type.builtin_type);
 	if (return_type.builtin_type == Variant::INT) {
 		*VariantInternal::get_int(&r_result) = int64_t(regs.integers[result]);

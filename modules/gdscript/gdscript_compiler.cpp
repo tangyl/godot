@@ -456,19 +456,92 @@ struct GDScriptCompiler::UnboxedArithmeticBuilder {
 
 	// Leaf format: result register, constant count, one exact type per
 	// parameter, [register, pool index] for constants, then arithmetic ops.
+	// A negative result register marks a two-exit leaf. Its body starts
+	// with [comparison, lhs, rhs, true word count, true reg, false reg].
+	Vector<int> finish_leaf(uint32_t p_argc, int p_result) {
+		Vector<int> program;
+		program.push_back(p_result);
+		program.push_back(0);
+		for (uint32_t i = 1; i <= p_argc; i++) {
+			program.push_back(slots[i].type);
+		}
+		int constants = 0;
+		for (uint32_t i = 1; i < slots.size(); i++) {
+			if (slots[i].constant.get_type() != Variant::NIL) {
+				program.push_back(i);
+				program.push_back(codegen.add_constant(slots[i].constant).address);
+				constants++;
+			}
+		}
+		program.write[1] = constants;
+		for (int word : body) {
+			program.push_back(word);
+		}
+		return program;
+	}
+
+	Vector<int> build_branch_leaf(const GDScriptParser::FunctionNode *p_func) {
+		using Node = GDScriptParser::Node;
+		const auto &statements = p_func->body->statements;
+		const auto *branch = static_cast<const GDScriptParser::IfNode *>(statements[0]);
+		// Accept exactly "if ...: return ...; return ..." or a terminal
+		// if/else. Never cross a join or discard an intervening statement.
+		if (!branch->condition || branch->condition->type != Node::BINARY_OPERATOR ||
+				!branch->true_block || branch->true_block->statements.size() != 1 ||
+				(branch->false_block ? (statements.size() != 1 || branch->false_block->statements.size() != 1) : statements.size() != 2)) {
+			return {};
+		}
+		const auto *condition = static_cast<const GDScriptParser::BinaryOpNode *>(branch->condition);
+		switch (condition->variant_op) {
+			case Variant::OP_EQUAL:
+			case Variant::OP_NOT_EQUAL:
+			case Variant::OP_LESS:
+			case Variant::OP_LESS_EQUAL:
+			case Variant::OP_GREATER:
+			case Variant::OP_GREATER_EQUAL:
+				break;
+			default:
+				return {};
+		}
+		// The comparison itself reads only parameters and constants. Each arm
+		// then has its own straight-line program, with no speculative work.
+		int lhs = bind(condition->left_operand, false);
+		int rhs = bind(condition->right_operand, false);
+		if (lhs < 0 || rhs < 0) {
+			return {};
+		}
+		auto lower_return = [&](const Node *p_node) {
+			if (p_node->type != Node::RETURN) {
+				return -1;
+			}
+			const auto *ret = static_cast<const GDScriptParser::ReturnNode *>(p_node);
+			return ret->return_value && !ret->void_return && !ret->use_conversion ? expression(ret->return_value) : -1;
+		};
+		body.resize(6);
+		body[0] = condition->variant_op;
+		body[1] = lhs;
+		body[2] = rhs;
+		const int yes = lower_return(branch->true_block->statements[0]);
+		body[3] = body.size() - 6;
+		const int no = lower_return(branch->false_block ? branch->false_block->statements[0] : statements[1]);
+		if (yes < 0 || no < 0) {
+			return {};
+		}
+		for (const Slot &slot : slots) {
+			if (slot.type != Variant::INT) {
+				return {};
+			}
+		}
+		body[4] = yes;
+		body[5] = no;
+		return finish_leaf(p_func->parameters.size(), -1);
+	}
+
 	Vector<int> build_leaf(GDScriptCompiler &p_compiler, const GDScriptParser::FunctionNode *p_func, const GDScriptDataType &p_return) {
 		if (p_return.kind != GDScriptDataType::BUILTIN || (p_return.builtin_type != Variant::INT && p_return.builtin_type != Variant::FLOAT && p_return.builtin_type != Variant::VECTOR3)) {
 			return {};
 		}
 		const auto &statements = p_func->body->statements;
-		if (statements.is_empty() || statements[statements.size() - 1]->type != GDScriptParser::Node::RETURN) {
-			return {};
-		}
-		const auto *ret = static_cast<const GDScriptParser::ReturnNode *>(statements[statements.size() - 1]);
-		if (!ret->return_value || ret->void_return || ret->use_conversion) {
-			return {};
-		}
-
 		// Include unused parameters: a bad argument still has to raise an error.
 		for (const auto *param : p_func->parameters) {
 			const Address *addr = codegen.parameters.getptr(param->identifier->name);
@@ -480,6 +553,16 @@ struct GDScriptCompiler::UnboxedArithmeticBuilder {
 				return {};
 			}
 			leaf_values.insert(param->identifier->name, slot);
+		}
+		if (!statements.is_empty() && statements[0]->type == GDScriptParser::Node::IF && p_return.builtin_type == Variant::INT) {
+			return build_branch_leaf(p_func);
+		}
+		if (statements.is_empty() || statements[statements.size() - 1]->type != GDScriptParser::Node::RETURN) {
+			return {};
+		}
+		const auto *ret = static_cast<const GDScriptParser::ReturnNode *>(statements[statements.size() - 1]);
+		if (!ret->return_value || ret->void_return || ret->use_conversion) {
+			return {};
 		}
 		for (uint32_t i = 0; i + 1 < statements.size(); i++) {
 			const auto *statement = statements[i];
@@ -520,25 +603,7 @@ struct GDScriptCompiler::UnboxedArithmeticBuilder {
 		if (result < 0 || body.is_empty() || slots[result].type != p_return.builtin_type) {
 			return {};
 		}
-		Vector<int> program;
-		program.push_back(result);
-		program.push_back(0);
-		for (uint32_t i = 1; i <= p_func->parameters.size(); i++) {
-			program.push_back(slots[i].type);
-		}
-		int constants = 0;
-		for (uint32_t i = 1; i < slots.size(); i++) {
-			if (slots[i].constant.get_type() != Variant::NIL) {
-				program.push_back(i);
-				program.push_back(codegen.add_constant(slots[i].constant).address);
-				constants++;
-			}
-		}
-		program.write[1] = constants;
-		for (int word : body) {
-			program.push_back(word);
-		}
-		return program;
+		return finish_leaf(p_func->parameters.size(), result);
 	}
 
 	void write(const Address &p_count) {
@@ -4163,7 +4228,7 @@ GDScriptFunction *GDScriptCompiler::_parse_function(Error &r_error, GDScript *p_
 			p_func->body->statements.size() <= GDScriptFunction::UnboxedLoop::MAX_OPS && p_func->parameters.size() < GDScriptFunction::UnboxedLoop::MAX_SLOTS) {
 		UnboxedArithmeticBuilder builder(codegen, StringName());
 		leaf = builder.build_leaf(*this, p_func, return_type);
-		if (!leaf.is_empty() && leaf[1] == 0) {
+		if (!leaf.is_empty() && leaf[0] >= 0 && leaf[1] == 0) {
 			inline_leaf = builder.inline_shape(p_func->parameters.size(), leaf[0]);
 		}
 	}
