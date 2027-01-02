@@ -1536,11 +1536,36 @@ GDScript::~GDScript() {
 //         INSTANCE         //
 //////////////////////////////
 
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+// Cache metadata, never an instance, value or backing array. Setters and
+// getters below must still run on each access, including reentrant ones.
+template <typename Info>
+static _FORCE_INLINE_ const Info *lookup_script_member(const HashMap<StringName, Info> &p_table, const StringName &p_name, uint64_t p_generation) {
+	struct FieldEntry {
+		uint64_t generation;
+		const void *name_key;
+		const Info *info;
+	};
+	static thread_local FieldEntry fields[64] = {};
+	FieldEntry &entry = fields[((uintptr_t(&p_name) / sizeof(StringName)) ^ p_generation) & 63];
+	const void *key = p_name.data_unique_pointer();
+	if (likely(p_generation && entry.generation == p_generation && entry.name_key == key)) {
+		return entry.info;
+	}
+	const Info *info = p_table.getptr(p_name);
+	entry = { p_generation, key, info };
+	return info;
+}
+#endif
+
 bool GDScriptInstance::set(const StringName &p_name, const Variant &p_value) {
 	{
-		HashMap<StringName, GDScript::MemberInfo>::Iterator E = script->member_indices.find(p_name);
-		if (E) {
-			const GDScript::MemberInfo *member = &E->value;
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+		const GDScript::MemberInfo *member = lookup_script_member(script->member_indices, p_name, script->lookup_generation);
+#else
+		const GDScript::MemberInfo *member = script->member_indices.getptr(p_name);
+#endif
+		if (member) {
 			Variant value = p_value;
 			if (!member->data_type.is_type(value)) {
 				const Variant *args = &p_value;
@@ -1611,15 +1636,19 @@ bool GDScriptInstance::set(const StringName &p_name, const Variant &p_value) {
 
 bool GDScriptInstance::get(const StringName &p_name, Variant &r_ret) const {
 	{
-		HashMap<StringName, GDScript::MemberInfo>::ConstIterator E = script->member_indices.find(p_name);
-		if (E) {
-			if (likely(script->valid) && E->value.getter) {
+#if !defined(DEBUG_ENABLED) && !defined(TOOLS_ENABLED)
+		const GDScript::MemberInfo *member = lookup_script_member(script->member_indices, p_name, script->lookup_generation);
+#else
+		const GDScript::MemberInfo *member = script->member_indices.getptr(p_name);
+#endif
+		if (member) {
+			if (likely(script->valid) && member->getter) {
 				Callable::CallError err;
-				const Variant ret = const_cast<GDScriptInstance *>(this)->callp(E->value.getter, nullptr, 0, err);
+				const Variant ret = const_cast<GDScriptInstance *>(this)->callp(member->getter, nullptr, 0, err);
 				r_ret = (err.error == Callable::CallError::CALL_OK) ? ret : Variant();
 				return true;
 			}
-			r_ret = members[E->value.index];
+			r_ret = members[member->index];
 			return true;
 		}
 	}
