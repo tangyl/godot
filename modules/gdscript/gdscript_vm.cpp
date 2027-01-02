@@ -2478,6 +2478,27 @@ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_a
 						if (!PlainField::transfer(object, *index, dst, false)) {
 							bool accepted;
 							*dst = object->get(*index, &accepted);
+							// Consume an integer adjustment of this property without another
+							// dispatch. Keep the setter separate: a getter may have changed
+							// the receiver. Only overwrite an empty or integer result.
+							constexpr int op_words = 7 + sizeof(Variant::ValidatedOperatorEvaluator) / sizeof(int);
+							if (dst->get_type() == Variant::INT && _code_size - ip >= 4 + op_words && _code_ptr[ip + 4] == OPCODE_OPERATOR) {
+								const int *op = _code_ptr + ip + 4;
+								// Leave first-use initialization and mismatched signatures to the VM.
+								if (op[5] == ((Variant::INT << 8) | Variant::INT) && op[1] == _code_ptr[ip + 2] &&
+										(op[2] & ADDR_TYPE_MASK) == (ADDR_TYPE_CONSTANT << ADDR_BITS) &&
+										!(op[3] & ADDR_TYPE_MASK) && (op[4] == Variant::OP_ADD || op[4] == Variant::OP_SUBTRACT)) {
+									const Variant &rhs = _constants_ptr[op[2] & ADDR_MASK];
+									Variant &result = stack[op[3]];
+									if (rhs.get_type() == Variant::INT && (result.get_type() == Variant::NIL || result.get_type() == Variant::INT)) {
+										const uint64_t a = *VariantInternal::get_int(dst);
+										const uint64_t b = *VariantInternal::get_int(&rhs);
+										VariantInternal::set_type(result, Variant::INT);
+										*VariantInternal::get_int(&result) = int64_t(op[4] == Variant::OP_ADD ? a + b : a - b);
+										ip += op_words;
+									}
+								}
+							}
 						}
 						ip += 4;
 						DISPATCH_OPCODE;
